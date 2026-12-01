@@ -1,0 +1,175 @@
+"""Database steps: dump copy, import, procedures, triggers and definers."""
+
+from __future__ import annotations
+
+import collections
+import datetime
+import pathlib
+import re
+import shlex
+import sys
+
+from .constants import (
+    BACKUP_DIR,
+    DEFINER_CLAUSE_RE,
+    DENORMALISED_PROCEDURES,
+    EN_US_WEEKDAYS,
+    PROD_SSH_OPTIONS,
+    REPLICA_DUMP,
+)
+from .remote import MySQL, Remote
+
+
+def dump_path_for(date: datetime.date) -> pathlib.PurePosixPath:
+    """Return the path of the nightly dump for the weekday of the date."""
+    weekday = EN_US_WEEKDAYS[date.weekday()]
+    return BACKUP_DIR / f"confluence.{weekday}.sql.gz"
+
+
+def copy_db_dump(prod_db: Remote, dev_db_host: str, src_path: pathlib.PurePosixPath) -> pathlib.PurePosixPath:
+    """Copy the dump from the production DB host to the test DB host.
+
+    Stop if the dump is missing or empty. Show the time of the dump, so that
+    the operator can see if the backup job ran today.
+    """
+    quoted = shlex.quote(str(src_path))
+    prod_db.run_bash(f"test -s {quoted} && ls -l --time-style=full-iso {quoted}")
+    prod_db.run(
+        [
+            "scp",
+            *PROD_SSH_OPTIONS,
+            str(src_path),
+            f"{prod_db.user}@{dev_db_host}:{REPLICA_DUMP}",
+        ]
+    )
+    return REPLICA_DUMP
+
+
+def recreate_db(mysql: MySQL) -> None:
+    """Drop the test database and create it again, empty."""
+    db = mysql.database
+    mysql.execute(
+        f"DROP DATABASE IF EXISTS `{db}`;\nCREATE DATABASE `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;\n",
+        use_database=False,
+    )
+
+
+def import_db_dump(mysql: MySQL, dump: pathlib.PurePosixPath) -> None:
+    """Import the gzip dump into the test database.
+
+    pipefail makes a gunzip error fail the command. The exit code goes back
+    through SSH, so the script stops on an error.
+    """
+    client = mysql.client_args() + ["--max_allowed_packet=384M"]
+    mysql.remote.run_bash(f"time gunzip -c {shlex.quote(str(dump))} | {shlex.join(client)}")
+
+
+def delete_db_dump(remote: Remote, dump: pathlib.PurePosixPath) -> None:
+    """Delete the copied dump on the test DB host.
+
+    Delete only the copy (REPLICA_DUMP), never the nightly dumps of production.
+    """
+    if dump != REPLICA_DUMP:
+        raise ValueError(f"refusing to delete {dump}: it is not the copied dump {REPLICA_DUMP}")
+    remote.run(["rm", "--verbose", "--", str(dump)])
+
+
+def procedures_sql(definer: str) -> str:
+    """Return the SQL that creates the procedures again with the definer.
+
+    This is solution 3 (MySQL 8.x) of the Atlassian article "Rebuild Confluence
+    procedures and triggers in a MySQL database".
+    """
+    drops = "".join(f"DROP PROCEDURE IF EXISTS `{name}`;\n" for name in DENORMALISED_PROCEDURES)
+    creates = "".join(
+        f"CREATE DEFINER = {definer} PROCEDURE `{name}`(OUT isServiceDisabled TINYINT(1))\n"
+        "BEGIN\n"
+        "    SET isServiceDisabled = TRUE;\n"
+        "END//\n\n"
+        for name in DENORMALISED_PROCEDURES
+    )
+    return drops + "\nDELIMITER //\n\n" + creates + "DELIMITER ;\n"
+
+
+def fix_procedures(mysql: MySQL, definer: str) -> None:
+    """Create the "denormalised permissions" procedures again with the test definer."""
+    mysql.execute(procedures_sql(definer))
+
+
+def rewrite_definers(sql: str, new_definer: str) -> tuple[str, collections.Counter[str]]:
+    """Replace every other definer in the DEFINER clauses with the new definer.
+
+    This is the same as the trigger step of the Atlassian article: "replace
+    every old definer with the new one". Only DEFINER clauses change, not
+    other text. Return the new SQL and the count of each replaced definer.
+    """
+    replaced: collections.Counter[str] = collections.Counter()
+
+    def replace(match: re.Match[str]) -> str:
+        """Return the DEFINER clause with the new definer."""
+        if match.group(2) == new_definer:
+            return match.group(0)
+        replaced[match.group(2)] += 1
+        return match.group(1) + new_definer
+
+    return DEFINER_CLAUSE_RE.sub(replace, sql), replaced
+
+
+def fix_triggers(mysql: MySQL, new_definer: str, dry_run: bool) -> None:
+    """Export the triggers, change their definers, and import them again.
+
+    This is the trigger step of the Atlassian article "Rebuild Confluence
+    procedures and triggers in a MySQL database", with the same mysqldump
+    options.
+    """
+    dump = mysql.remote.run(
+        [
+            "mysqldump",
+            f"--user={mysql.admin_user}",
+            "--triggers",
+            "--add-drop-trigger",
+            "--no-create-info",
+            "--no-data",
+            "--no-create-db",
+            "--skip-opt",
+            mysql.database,
+        ],
+        capture=True,
+    )
+    if dry_run:
+        print(f"# (dry run) In the trigger dump, change every other definer to {new_definer}, then import it.")
+        mysql.execute(f"-- trigger dump with DEFINER={new_definer}")
+        return
+
+    new_dump, replaced = rewrite_definers(dump, new_definer)
+    if not replaced:
+        print(f"All triggers already use the definer {new_definer}.")
+        return
+    for old_definer, count in sorted(replaced.items()):
+        print(f"Changing {count} trigger definer(s) from {old_definer} to {new_definer}.")
+    mysql.execute(new_dump)
+
+
+def report_foreign_definers(mysql: MySQL, expected_definer: str, dry_run: bool) -> None:
+    """Show all triggers, routines and views that do not use the expected definer."""
+    db = mysql.database
+    output = mysql.execute(
+        "SELECT 'TRIGGER', TRIGGER_NAME, DEFINER FROM information_schema.TRIGGERS "
+        f"WHERE TRIGGER_SCHEMA = '{db}'\n"
+        "UNION ALL SELECT 'ROUTINE', ROUTINE_NAME, DEFINER FROM information_schema.ROUTINES "
+        f"WHERE ROUTINE_SCHEMA = '{db}'\n"
+        "UNION ALL SELECT 'VIEW', TABLE_NAME, DEFINER FROM information_schema.VIEWS "
+        f"WHERE TABLE_SCHEMA = '{db}';\n",
+        capture=True,
+    )
+    if dry_run:
+        return
+    # information_schema shows the definer without backticks: user@host
+    expected = expected_definer.replace("`", "")
+    foreign = [line for line in output.splitlines() if line and line.split("\t")[-1] != expected]
+    if foreign:
+        print(f"WARNING: These objects do not use the definer {expected}:", file=sys.stderr)
+        for line in foreign:
+            print("  " + line.replace("\t", "  "), file=sys.stderr)
+    else:
+        print(f"All triggers, routines and views use the definer {expected}.")
