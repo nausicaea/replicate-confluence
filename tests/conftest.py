@@ -84,7 +84,7 @@ def _mysql_reason() -> str | None:
     try:
         subprocess.run(["mysql", "-N", "-B", "-e", "SELECT 1"], check=True, capture_output=True, timeout=10)
     except (subprocess.SubprocessError, OSError) as exc:
-        return f"no local MySQL server for the root user without a password ({exc})"
+        return f"the mysql client cannot connect to a local server as root (socket or ~/.my.cnf): {exc}"
     return None
 
 

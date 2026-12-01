@@ -123,11 +123,12 @@ class JobHost:
 
     # Lock and run directory ------------------------------------------------
 
-    def acquire_lock(self) -> None:
-        """Make the run directory and take the lock.
+    def acquire_lock(self) -> bool:
+        """Take the lock and make the run directory.
 
         If the lock already has this run ID (for example, after a connection
         error or with --resume), continue. If it has another run ID, stop.
+        Return True if this call made the lock.
         """
         base, run, lock = (shlex.quote(str(p)) for p in (self.base_dir, self.run_id, self.lock_path))
         run_dir = shlex.quote(str(self.run_dir))
@@ -139,7 +140,7 @@ class JobHost:
             capture=True,
         )
         if self.dry_run:
-            return
+            return False
         words = output.split()
         if not words or words[0] not in ("acquired", "held"):
             owner = " ".join(words[1:]) or "?"
@@ -150,11 +151,15 @@ class JobHost:
             )
         how = "new lock" if words[0] == "acquired" else "this run already has the lock"
         print(f"Lock on {self.remote.host}: {self.lock_path} -> {self.run_id} ({how}).")
+        return words[0] == "acquired"
 
     def release_lock(self) -> None:
-        """Remove the lock, if it has this run ID."""
+        """Remove the lock, if it has this run ID, and the run directory, if it is empty."""
         run, lock = shlex.quote(self.run_id), shlex.quote(str(self.lock_path))
-        self.remote.run_bash(f'if [ "$(readlink {lock} 2>/dev/null)" = {run} ]; then rm -f {lock}; fi')
+        self.remote.run_bash(
+            f"rmdir {shlex.quote(str(self.run_dir))} 2>/dev/null || true; "
+            f'if [ "$(readlink {lock} 2>/dev/null)" = {run} ]; then rm -f {lock}; fi'
+        )
 
     def cleanup(self) -> None:
         """Stop the tmux sessions of this run, delete the run directory and remove the lock."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pathlib
 import shlex
 from typing import Any
 
@@ -223,3 +224,13 @@ def test_failed_job_keeps_logs_and_lock(
     run_dirs = [d for d in remote_dirs.host(DEV_DB).iterdir() if d.is_dir() and not d.is_symlink()]
     assert len(run_dirs) == 1 and (run_dirs[0] / "db-import.log").exists()
     assert (remote_dirs.host(DEV_DB) / "lock").is_symlink()
+
+
+def test_lock_on_one_host_only(fake_ssh: FakeSsh, remote_dirs: RemoteDirs, full: list[str]) -> None:
+    """If only DEV_DB has the lock of another run, the script removes its new lock on DEV again."""
+    remote_dirs.host(DEV_DB).mkdir(parents=True)
+    (remote_dirs.host(DEV_DB) / "lock").symlink_to("other-run")
+    _, error = run(fake_ssh, full)
+    assert error and f"{DEV_DB} has the lock of the run other-run" in error, error
+    assert list(remote_dirs.host(DEV).iterdir()) == []
+    assert (remote_dirs.host(DEV_DB) / "lock").readlink() == pathlib.Path("other-run")

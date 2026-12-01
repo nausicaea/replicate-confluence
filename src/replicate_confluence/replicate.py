@@ -254,8 +254,7 @@ def run_replicate(args: argparse.Namespace) -> None:
 
         # All safety checks are complete. The lock is the first change.
         step(f"Take the lock on the test hosts ({args.remote_dir}/lock)")
-        for jobs in test_jobs:
-            jobs.acquire_lock()
+        _take_locks(test_jobs)
         if journal is None and not dry_run:
             journal = Journal.create(args.journal_dir, run_id, settings, str(args.dump_file) if args.database else None)
 
@@ -356,6 +355,23 @@ def _replicate_steps(run: _Run, dev_definer_host: str, banner: str | None) -> No
         )
         step("Examine the definers")
         report_foreign_definers(mysql, dev_definer, dry_run)
+
+
+def _take_locks(test_jobs: list[JobHost]) -> None:
+    """Take the lock on each test host.
+
+    If a host has the lock of another run, remove the locks that this call
+    made on the other hosts. Then the stopped run leaves no change.
+    """
+    made: list[JobHost] = []
+    try:
+        for jobs in test_jobs:
+            if jobs.acquire_lock():
+                made.append(jobs)
+    except BaseException:
+        for jobs in made:
+            jobs.release_lock()
+        raise
 
 
 def _show_failure_help(test_jobs: list[JobHost], journal: Journal | None) -> None:
