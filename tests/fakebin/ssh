@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Fake ssh: record the host and the command, and print canned output."""
+import json, os, sys
+args = sys.argv[1:]
+i = 0
+while args[i].startswith("-"):
+    i += 2 if args[i] in ("-o",) else 1
+target, command = args[i], args[i + 1]
+stdin = "" if sys.stdin.isatty() else sys.stdin.read()
+with open(os.environ["FAKE_SSH_LOG"], "a") as log:
+    log.write(json.dumps({"target": target, "options": args[:i], "command": command, "stdin": stdin}) + "\n")
+same = os.environ.get("FAKE_SAME_HOST") == "1"
+if "confluence-replication-target" in command:
+    host = target.split("@")[1]
+    print("present" if host in os.environ.get("FAKE_TEST_HOSTS", "").split(",") else "absent")
+elif "machine-id" in command:
+    print("id-prod\nprod.example.com\n---\n" + ("id-prod\nprod.example.com" if same else "id-dev\ndev.example.com"))
+elif "FROM mysql.user" in stdin:
+    print("10.0.0.3\n%")
+elif "SHOW GRANTS" in stdin:
+    print("GRANT ALL PRIVILEGES ON `confluence`.* TO `confluence`@`10.0.0.3`")
+elif "information_schema.TABLES" in stdin:
+    print("PLUGIN_SETTING")
+elif "HEX(setting_value)" in stdin:
+    print(os.environ["FAKE_SETTINGS_HEX"])
+elif command.startswith("mysqldump"):
+    print("/*!50017 DEFINER=`confluence`@`10.0.0.1`*/ /*!50003 TRIGGER t BEFORE INSERT ON CONTENT FOR EACH ROW SET NEW.N = 1 */;;")
+elif "information_schema.TRIGGERS" in stdin:
+    print("TRIGGER\tt\tconfluence@10.0.0.3")
