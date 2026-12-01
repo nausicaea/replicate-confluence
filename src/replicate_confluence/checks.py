@@ -38,8 +38,8 @@ def check_host_role(remote: Remote, is_test: bool, dry_run: bool) -> None:
 def check_target_is_other_host(source: Remote, target_host: str, dry_run: bool) -> None:
     """Stop if, seen from the source host, the target host is the source host.
 
-    The check runs on the source host (production), because rsync and scp
-    resolve the target name there. The name can resolve to a different
+    The check runs on the source host (production), because rsync resolves
+    the target name there. The name can resolve to a different
     address there than on the local computer. The check only reads
     /etc/machine-id and the host name on both hosts. It stops if both are
     the same.

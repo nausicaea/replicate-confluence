@@ -7,7 +7,7 @@ Environment:
   FAKE_TEST_HOSTS      hosts that have the target marker file (comma-separated).
   FAKE_SAME_HOST       "1": production sees the test host as itself.
   FAKE_SETTINGS_HEX    HEX() of the global settings value.
-  FAKE_REMOTE_DIR      commands that contain this path run locally with bash, in
+  FAKE_REMOTE_DIR      commands that contain this path (except rsync) run locally with bash, in
                        FAKE_REMOTE_DIR/<host> (each host has its own directory).
                        The stub tools in fakebin/tools come first on PATH.
   FAKE_SSH_FAULTS      JSON list of rules. A rule matches a call if "match" is in
@@ -106,7 +106,12 @@ def run_locally(capture: bool) -> tuple[str, int]:
     return (res.stdout or ""), res.returncode
 
 
-local = bool(os.environ.get("FAKE_REMOTE_DIR")) and os.environ["FAKE_REMOTE_DIR"] in command
+# rsync runs on production and only names a lock in the remote directory: canned output.
+local = (
+    bool(os.environ.get("FAKE_REMOTE_DIR"))
+    and os.environ["FAKE_REMOTE_DIR"] in command
+    and not command.startswith("rsync ")
+)
 when = fault()
 if when == "before":
     log(255, "before")

@@ -60,19 +60,34 @@ def wait_for_no_java(dev_app: Remote, timeout: int, java_user: str | None, jobs:
         jobs.run(f"java-wait-{secrets.token_hex(2)}", job_script(script))
 
 
-def sync_directory(prod: Remote, dev_host: str, path: pathlib.PurePosixPath, *, rsync_dry_run: bool = False) -> None:
+def sync_directory(
+    prod: Remote,
+    dev_host: str,
+    path: pathlib.PurePosixPath,
+    *,
+    rsync_dry_run: bool = False,
+    receiver_lock: pathlib.PurePosixPath | None = None,
+) -> None:
     """Copy a directory from production to the same path on the test host.
 
     rsync runs on production. It only reads there: the source is local, and
     --delete deletes only on the receiver (the test host).
 
+    After a connection error, the script runs rsync again. rsync then copies
+    only the files that are missing or different, and --partial keeps a
+    partly copied file for the next attempt. The old rsync can continue on
+    production for some time. Thus, with receiver_lock, the receiver on the
+    test host runs under flock: a new receiver waits until the old one stops.
+
     With rsync_dry_run, rsync compares the directories and shows the
     statistics (for example "Total transferred file size"), but it does not
     copy or delete files.
     """
-    options = ["--archive", "--delete", "--stats", "--human-readable"]
+    options = ["--archive", "--delete", "--partial", "--stats", "--human-readable"]
     if rsync_dry_run:
         options.append("--dry-run")
+    if receiver_lock is not None:
+        options.append("--rsync-path=" + shlex.join(["flock", str(receiver_lock), "rsync"]))
     prod.run(
         [
             "rsync",
@@ -209,20 +224,29 @@ def _replicate_steps(
         step(f"Make sure that no java process runs on {args.dev}")
         wait_for_no_java(dev_app, args.stop_timeout, args.java_user, dev_jobs)
 
-    if args.attachments:
-        step(f"{copy_verb} the attachments")
-        sync_directory(prod_app, args.dev, CONFLUENCE_HOME / "attachments", rsync_dry_run=args.rsync_dry_run)
-
-    if args.keys:
-        step(f"{copy_verb} the encryption keys")
-        sync_directory(prod_app, args.dev, CONFLUENCE_HOME / "keys", rsync_dry_run=args.rsync_dry_run)
+    for selected, name, what in (
+        (args.attachments, "attachments", "attachments"),
+        (args.keys, "keys", "encryption keys"),
+    ):
+        if selected:
+            step(f"{copy_verb} the {what}")
+            sync_directory(
+                prod_app,
+                args.dev,
+                CONFLUENCE_HOME / name,
+                rsync_dry_run=args.rsync_dry_run,
+                receiver_lock=dev_jobs.run_dir / f"rsync-{name}.lock" if dev_jobs else None,
+            )
 
     if args.database:
         dev_definer = f"`{args.user}`@`{dev_definer_host}`"
         src_dump = args.dump_file or dump_path_for(datetime.date.today())
 
         step(f"Copy the dump {src_dump}")
-        dest_dump = copy_db_dump(prod_db, args.dev_db, src_dump)
+        db_jobs = dev_mysql.jobs
+        dest_dump = copy_db_dump(
+            prod_db, args.dev_db, src_dump, receiver_lock=db_jobs.run_dir / "rsync-dump.lock" if db_jobs else None
+        )
 
         step("Drop and create the test database, then import the dump")
         recreate_and_import_db(dev_mysql, dest_dump)

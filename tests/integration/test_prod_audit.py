@@ -21,6 +21,7 @@ from replicate_confluence.constants import (
 )
 
 HOSTS = [PROD, PROD_DB, DEV, DEV_DB]
+RSYNC_OPTIONS = {"--archive", "--delete", "--partial", "--times", "--stats", "--human-readable", "--dry-run"}
 FULL_OPTIONS = ["replicate", "-A", "-K", "-D", "--delete-dump", "--execute", "--yes"]
 
 
@@ -75,16 +76,23 @@ def assert_production_read_only(entries: list[dict[str, Any]]) -> int:
         assert e["stdin"] == "", ("no input to production", e)
         words = remote_words(e)
         if words[0] == "rsync":
-            assert host == PROD
             src, dst = words[-2], words[-1]
-            assert src in (f"{CONFLUENCE_HOME}/attachments/", f"{CONFLUENCE_HOME}/keys/"), src
-            assert dst == f"root@{DEV}:{src}", dst  # the destination is the test host
-            assert f"--rsh={prod_opts}" in words, words
-            assert not any(w.startswith(("--remove-source", "--delete-before-transfer")) for w in words)
-        elif words[0] == "scp":
-            assert host == PROD_DB
-            assert words[1:-2] == PROD_SSH_OPTIONS and words[-1] == f"root@{DEV_DB}:{REPLICA_DUMP}", words
-            assert words[-2].startswith(str(BACKUP_DIR)), words
+            options = words[1:-2]
+            assert f"--rsh={prod_opts}" in options, words
+            # Only these options: nothing that deletes or changes files on the sender (production).
+            for option in options:
+                if option.startswith("--rsync-path="):
+                    # The receiver (on the test host) runs under flock, with a lock in the run directory.
+                    lock = shlex.split(option.removeprefix("--rsync-path="))
+                    assert lock[0] == "flock" and lock[2] == "rsync" and lock[1].endswith(".lock"), option
+                else:
+                    assert option in RSYNC_OPTIONS or option.startswith("--rsh="), option
+            if host == PROD:
+                assert src in (f"{CONFLUENCE_HOME}/attachments/", f"{CONFLUENCE_HOME}/keys/"), src
+                assert dst == f"root@{DEV}:{src}", dst  # the destination is the test host
+            else:
+                assert host == PROD_DB
+                assert src.startswith(str(BACKUP_DIR)) and dst == f"root@{DEV_DB}:{REPLICA_DUMP}", words
         elif words[:5] == ["bash", "-o", "errexit", "-o", "pipefail"]:
             script = words[-1]
             ok_identity = script.startswith(IDENTITY_COMMAND) and (
@@ -105,6 +113,8 @@ def test_full_run_production_read_only(fake_ssh: FakeSsh, full: list[str]) -> No
     assert assert_production_read_only(entries) > 0
     assert {host_of(e) for e in entries} == {PROD, PROD_DB, DEV, DEV_DB}
     assert all(e["options"] == LOCAL_SSH_OPTIONS for e in entries)
+    copies = [e for e in entries if remote_words(e)[0] == "rsync"]
+    assert {host_of(e) for e in copies} == {PROD, PROD_DB} and len(copies) == 3
 
 
 def test_checks_before_first_change(fake_ssh: FakeSsh, full: list[str]) -> None:

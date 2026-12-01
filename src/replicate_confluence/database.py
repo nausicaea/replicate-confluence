@@ -27,18 +27,34 @@ def dump_path_for(date: datetime.date) -> pathlib.PurePosixPath:
     return BACKUP_DIR / f"confluence.{weekday}.sql.gz"
 
 
-def copy_db_dump(prod_db: Remote, dev_db_host: str, src_path: pathlib.PurePosixPath) -> pathlib.PurePosixPath:
+def copy_db_dump(
+    prod_db: Remote,
+    dev_db_host: str,
+    src_path: pathlib.PurePosixPath,
+    *,
+    receiver_lock: pathlib.PurePosixPath | None = None,
+) -> pathlib.PurePosixPath:
     """Copy the dump from the production DB host to the test DB host.
 
     Stop if the dump is missing or empty. Show the time of the dump, so that
     the operator can see if the backup job ran today.
+
+    rsync runs on production and only reads there. After a connection
+    error, the script runs rsync again: --partial keeps the partly copied
+    file, and rsync continues from it. --times keeps the time of the dump,
+    so that a second run finds a complete copy quickly. With receiver_lock,
+    the receiver on the test host runs under flock (see sync_directory).
     """
     quoted = shlex.quote(str(src_path))
     prod_db.run_bash(f"test -s {quoted} && ls -l --time-style=full-iso {quoted}")
+    options = ["--partial", "--times", "--stats", "--human-readable"]
+    if receiver_lock is not None:
+        options.append("--rsync-path=" + shlex.join(["flock", str(receiver_lock), "rsync"]))
     prod_db.run(
         [
-            "scp",
-            *PROD_SSH_OPTIONS,
+            "rsync",
+            *options,
+            "--rsh=" + shlex.join(["ssh", *PROD_SSH_OPTIONS]),
             str(src_path),
             f"{prod_db.user}@{dev_db_host}:{REPLICA_DUMP}",
         ]

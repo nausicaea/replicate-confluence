@@ -93,7 +93,7 @@ def hostname(value: str) -> str:
     """Accept only a host name or an IPv4 address (argparse type).
 
     Characters such as ":", "@" and "/" would change the meaning of the rsync
-    and scp targets.
+    targets.
     """
     if not HOSTNAME_RE.match(value):
         raise argparse.ArgumentTypeError(f"not a valid host name: {value!r}")

@@ -41,7 +41,7 @@ REMOTE_EXIT_GUARD = "; e=$?; [ $e -ne 255 ] || e=254; exit $e"
 SSH_CONNECTION_ERROR = 255
 
 # SSH options for the connections that production starts to the test hosts
-# (rsync and scp). StrictHostKeyChecking=yes and UpdateHostKeys=no prevent
+# (rsync). StrictHostKeyChecking=yes and UpdateHostKeys=no prevent
 # changes to known_hosts on production.
 PROD_SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no"]
 
