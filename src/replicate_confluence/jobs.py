@@ -148,7 +148,8 @@ class JobHost:
                 f"active, or it stopped. To continue that run, use --resume {owner}. If no run is active, remove "
                 f"the stale lock: ssh {self.remote.target} rm {self.lock_path}. Nothing was changed."
             )
-        print(f"Lock on {self.remote.host}: {self.lock_path} -> {self.run_id} ({words[0]}).")
+        how = "new lock" if words[0] == "acquired" else "this run already has the lock"
+        print(f"Lock on {self.remote.host}: {self.lock_path} -> {self.run_id} ({how}).")
 
     def release_lock(self) -> None:
         """Remove the lock, if it has this run ID."""

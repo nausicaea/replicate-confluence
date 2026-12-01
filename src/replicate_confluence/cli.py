@@ -28,6 +28,14 @@ post-start  Configure the test instance after you start Confluence again:
 
 The default is a dry run. To run the commands, use --execute.
 
+Network loss and sleep mode of this computer: the long steps on the test
+hosts (java wait, import, SQL) run as jobs in tmux sessions. They continue
+when the connection stops. After a connection error, the script waits and
+tries again (--retry-limit). The script starts each job only once. A lock on
+the test hosts stops a second run. If this computer restarts, continue the
+run with the same command line and --resume RUN_ID. The script shows the run
+ID at the start.
+
 Protection of production: on the production hosts, the script only reads.
 Each test host must have the file /etc/confluence-replication-target, and no
 production host may have it (this finds swapped arguments). The script also
