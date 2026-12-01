@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import pathlib
 import secrets
 import shlex
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+from typing import Any
 
 from .checks import (
     check_definer_account,
@@ -18,7 +23,7 @@ from .checks import (
     resolve,
 )
 from .console import confirm, step
-from .constants import CONFLUENCE_HOME, DEFAULT_BANNER, PROD_SSH_OPTIONS, TARGET_MARKER_FILE
+from .constants import CONFLUENCE_HOME, DEFAULT_BANNER, PROD_SSH_OPTIONS, REPLICA_DUMP, TARGET_MARKER_FILE
 from .database import (
     copy_db_dump,
     delete_db_dump,
@@ -29,6 +34,7 @@ from .database import (
     report_foreign_definers,
 )
 from .jobs import JobHost, job_script, new_run_id
+from .journal import Journal
 from .remote import MySQL, Remote
 from .retry import RetryPolicy
 from .runner import Runner, dry_runner, subprocess_runner
@@ -99,6 +105,54 @@ def sync_directory(
     )
 
 
+def run_settings(args: argparse.Namespace, banner: str | None) -> dict[str, Any]:
+    """Return the settings of the run that --resume must find unchanged."""
+    return {
+        "hosts": [args.prod, args.prod_db, args.dev, args.dev_db],
+        "actions": [name for name in ("attachments", "keys", "database") if getattr(args, name)],
+        "rsync_dry_run": args.rsync_dry_run,
+        "ssh_user": args.ssh_user,
+        "remote_dir": str(args.remote_dir),
+        "service": args.service if args.stop_service else None,
+        "java_user": args.java_user,
+        "user": args.user,
+        "database_name": args.database_name,
+        "db_admin_user": args.db_admin_user,
+        "delete_dump": args.delete_dump,
+        "dev_definer_host": args.dev_definer_host,
+        "base_url": args.base_url,
+        "banner_sha256": hashlib.sha256(banner.encode("utf-8")).hexdigest() if banner else None,
+    }
+
+
+@dataclass
+class _Run:
+    """The hosts, jobs and journal of one replicate run."""
+
+    args: argparse.Namespace
+    prod_app: Remote
+    prod_db: Remote
+    dev_app: Remote
+    dev_mysql: MySQL
+    dev_jobs: JobHost | None
+    journal: Journal | None
+
+    @property
+    def dry_run(self) -> bool:
+        """Return True in a dry run."""
+        return not self.args.execute
+
+    def do(self, key: str, title: str, action: Callable[[], object]) -> None:
+        """Do a step, or skip it if the journal shows that it is complete."""
+        step(title)
+        if self.journal is not None and self.journal.is_done(key):
+            print(f"Skipped: the step is complete (run {self.journal.run_id}).")
+            return
+        action()
+        if self.journal is not None and not self.dry_run:
+            self.journal.mark_done(key)
+
+
 def run_replicate(args: argparse.Namespace) -> None:
     """Do the "replicate" command."""
     if not (args.attachments or args.keys or args.database):
@@ -125,18 +179,35 @@ def run_replicate(args: argparse.Namespace) -> None:
 
     # An rsync dry run without -D changes nothing on the test host. Then it is
     # not necessary to stop Confluence, to ask for confirmation, or to make a
-    # lock and a run directory.
+    # lock, a run directory and a journal.
     changes_test = args.database or not args.rsync_dry_run
-    copy_verb = "Compare (rsync dry run)" if args.rsync_dry_run else "Copy"
+    if args.resume and not changes_test:
+        raise SystemExit("error: an rsync dry run without -D has nothing to resume.")
 
-    run_id = new_run_id()
+    settings = run_settings(args, banner)
+    journal = None
+    if args.resume:
+        journal = Journal.load(args.journal_dir, args.resume, settings, read_only=dry_run)
+        if args.dump_file is None and journal.dump_file:
+            args.dump_file = pathlib.PurePosixPath(journal.dump_file)
+        elif args.database and str(args.dump_file) != journal.dump_file:
+            raise SystemExit(
+                f"error: --resume {args.resume} needs the same dump file as the first attempt ({journal.dump_file}). "
+                "Nothing was changed."
+            )
+    run_id = args.resume or new_run_id()
+    if args.database and args.dump_file is None:
+        # Keep the dump file of the start of the run (the weekday changes at midnight).
+        args.dump_file = dump_path_for(datetime.date.today())
+
     test_jobs: list[JobHost] = []
     dev_jobs = db_jobs = None
     if changes_test:
-        dev_jobs = JobHost(dev_app, args.remote_dir, run_id, dry_run=dry_run)
+        resuming = args.resume is not None
+        dev_jobs = JobHost(dev_app, args.remote_dir, run_id, dry_run=dry_run, restart_failed=resuming)
         test_jobs.append(dev_jobs)
         if args.database:
-            db_jobs = JobHost(dev_db, args.remote_dir, run_id, dry_run=dry_run)
+            db_jobs = JobHost(dev_db, args.remote_dir, run_id, dry_run=dry_run, restart_failed=resuming)
             test_jobs.append(db_jobs)
     dev_mysql = MySQL(dev_db, args.db_admin_user, args.database_name, jobs=db_jobs)
 
@@ -146,9 +217,12 @@ def run_replicate(args: argparse.Namespace) -> None:
         targets = [f"Confluence on {args.dev}"]
         if args.database:
             targets.append(f"database '{args.database_name}' on {args.dev_db}")
-        confirm("This overwrites " + " and ".join(targets) + ".")
+        what = "This overwrites " + " and ".join(targets) + "."
+        confirm(f"{what} (Continue the run {run_id}.)" if journal else what)
     if test_jobs:
         print(f"Run ID: {run_id}")
+        if journal is not None:
+            print(f"Complete steps of this run: {', '.join(journal.completed) or 'none'}.")
 
     step(f"Make sure that the hosts have the correct role ({TARGET_MARKER_FILE})")
     uses_app = args.attachments or args.keys
@@ -182,18 +256,23 @@ def run_replicate(args: argparse.Namespace) -> None:
         step(f"Take the lock on the test hosts ({args.remote_dir}/lock)")
         for jobs in test_jobs:
             jobs.acquire_lock()
+        if journal is None and not dry_run:
+            journal = Journal.create(args.journal_dir, run_id, settings, str(args.dump_file) if args.database else None)
 
+    run = _Run(args, prod_app, prod_db, dev_app, dev_mysql, dev_jobs, journal)
     try:
-        _replicate_steps(args, prod_app, prod_db, dev_app, dev_mysql, dev_jobs, dev_definer_host, banner, copy_verb)
+        _replicate_steps(run, dev_definer_host, banner)
     except BaseException:
         if test_jobs and not dry_run:
-            _show_failure_help(test_jobs)
+            _show_failure_help(test_jobs, journal)
         raise
 
     if test_jobs:
         step("Clean up the test hosts (tmux sessions, run directory, lock)")
         for jobs in test_jobs:
             jobs.cleanup()
+    if journal is not None:
+        journal.remove()
 
     if dry_run:
         print("\n# Dry run complete.")
@@ -203,81 +282,94 @@ def run_replicate(args: argparse.Namespace) -> None:
         print("\nDone. The rsync dry run changed nothing.")
 
 
-def _replicate_steps(
-    args: argparse.Namespace,
-    prod_app: Remote,
-    prod_db: Remote,
-    dev_app: Remote,
-    dev_mysql: MySQL,
-    dev_jobs: JobHost | None,
-    dev_definer_host: str,
-    banner: str | None,
-    copy_verb: str,
-) -> None:
-    """Do the steps that change the test hosts (after the checks and the lock)."""
-    dry_run = not args.execute
-    if dev_jobs is not None:
+def _replicate_steps(run: _Run, dev_definer_host: str, banner: str | None) -> None:
+    """Do the steps that change the test hosts (after the checks and the lock).
+
+    "Stop" and the java wait always run, also with --resume: somebody can
+    start Confluence between two attempts. The journal skips the other
+    steps when they are complete.
+    """
+    args, dry_run = run.args, run.dry_run
+    copy_verb = "Compare (rsync dry run)" if args.rsync_dry_run else "Copy"
+    if run.dev_jobs is not None:
         if args.stop_service:
             step(f"Stop {args.service} on {args.dev}")
-            dev_app.run(["systemctl", "stop", args.service])
+            run.dev_app.run(["systemctl", "stop", args.service])
 
         step(f"Make sure that no java process runs on {args.dev}")
-        wait_for_no_java(dev_app, args.stop_timeout, args.java_user, dev_jobs)
+        wait_for_no_java(run.dev_app, args.stop_timeout, args.java_user, run.dev_jobs)
 
     for selected, name, what in (
         (args.attachments, "attachments", "attachments"),
         (args.keys, "keys", "encryption keys"),
     ):
         if selected:
-            step(f"{copy_verb} the {what}")
-            sync_directory(
-                prod_app,
-                args.dev,
-                CONFLUENCE_HOME / name,
-                rsync_dry_run=args.rsync_dry_run,
-                receiver_lock=dev_jobs.run_dir / f"rsync-{name}.lock" if dev_jobs else None,
+            lock = run.dev_jobs.run_dir / f"rsync-{name}.lock" if run.dev_jobs else None
+            run.do(
+                f"rsync-{name}",
+                f"{copy_verb} the {what}",
+                partial(
+                    sync_directory,
+                    run.prod_app,
+                    args.dev,
+                    CONFLUENCE_HOME / name,
+                    rsync_dry_run=args.rsync_dry_run,
+                    receiver_lock=lock,
+                ),
             )
 
     if args.database:
+        mysql = run.dev_mysql
         dev_definer = f"`{args.user}`@`{dev_definer_host}`"
-        src_dump = args.dump_file or dump_path_for(datetime.date.today())
+        src_dump = args.dump_file
+        dest_dump = REPLICA_DUMP
+        dump_lock = mysql.jobs.run_dir / "rsync-dump.lock" if mysql.jobs else None
 
-        step(f"Copy the dump {src_dump}")
-        db_jobs = dev_mysql.jobs
-        dest_dump = copy_db_dump(
-            prod_db, args.dev_db, src_dump, receiver_lock=db_jobs.run_dir / "rsync-dump.lock" if db_jobs else None
+        run.do(
+            "dump-copy",
+            f"Copy the dump {src_dump}",
+            partial(copy_db_dump, run.prod_db, args.dev_db, src_dump, receiver_lock=dump_lock),
         )
-
-        step("Drop and create the test database, then import the dump")
-        recreate_and_import_db(dev_mysql, dest_dump)
-
+        run.do(
+            "db-import",
+            "Drop and create the test database, then import the dump",
+            partial(recreate_and_import_db, mysql, dest_dump),
+        )
         if args.delete_dump:
-            step(f"Delete the copied dump {dest_dump}")
-            delete_db_dump(dev_mysql.remote, dest_dump)
-
-        step(f"Replace the stored procedures (definer {dev_definer})")
-        fix_procedures(dev_mysql, dev_definer)
-
-        step(f"Change the trigger definers to {dev_definer}")
-        fix_triggers(dev_mysql, dev_definer, dry_run)
-
-        step("Set the base URL, the test instance marker and the banner")
-        update_global_settings(dev_mysql, args.base_url, args.dev, banner, dry_run)
-
+            run.do(
+                "dump-delete", f"Delete the copied dump {dest_dump}", partial(delete_db_dump, mysql.remote, dest_dump)
+            )
+        run.do(
+            "procedures",
+            f"Replace the stored procedures (definer {dev_definer})",
+            partial(fix_procedures, mysql, dev_definer),
+        )
+        run.do(
+            "triggers",
+            f"Change the trigger definers to {dev_definer}",
+            partial(fix_triggers, mysql, dev_definer, dry_run),
+        )
+        run.do(
+            "settings",
+            "Set the base URL, the test instance marker and the banner",
+            partial(update_global_settings, mysql, args.base_url, args.dev, banner, dry_run),
+        )
         step("Examine the definers")
-        report_foreign_definers(dev_mysql, dev_definer, dry_run)
+        report_foreign_definers(mysql, dev_definer, dry_run)
 
 
-def _show_failure_help(test_jobs: list[JobHost]) -> None:
-    """Show where the logs are, and how to continue or to remove the lock."""
+def _show_failure_help(test_jobs: list[JobHost], journal: Journal | None) -> None:
+    """Show how to continue the run, where the logs are, and how to remove the lock."""
     first = test_jobs[0]
-    lines = [
-        "",
-        f"The run {first.run_id} stopped. Jobs that run on the test hosts continue. The logs stay on the test hosts:",
-    ]
-    lines += [f"  {jobs.describe_logs()}" for jobs in test_jobs]
+    lines = ["", f"The run {first.run_id} stopped. Jobs that run on the test hosts continue."]
+    if journal is not None:
+        lines += [
+            f"To continue the run, use the same command line with --resume {first.run_id}.",
+            f"Journal: {journal.path}",
+        ]
+    lines += ["The logs stay on the test hosts:", *(f"  {jobs.describe_logs()}" for jobs in test_jobs)]
     lines += [
-        "The lock stays on the test hosts. A new run stops at the lock. To remove it:",
+        "The lock stays on the test hosts. A new run (without --resume) stops at the lock. To remove it:",
         *(f"  ssh {jobs.remote.target} rm {jobs.lock_path}" for jobs in test_jobs),
     ]
     print("\n".join(lines), file=sys.stderr, flush=True)

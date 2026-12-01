@@ -120,7 +120,7 @@ def test_lock(remote_dirs: RemoteDirs) -> None:
     second = job_host(remote_dirs, "run-2")
     with pytest.raises(SystemExit, match=r"has the lock of the run run-1.*rm .*/lock"):
         second.acquire_lock()
-    assert not (remote_dirs.host(DEV) / "run-2").exists() or not any((remote_dirs.host(DEV) / "run-2").iterdir())
+    assert not (remote_dirs.host(DEV) / "run-2").exists()
     first.release_lock()
     second.acquire_lock()
 

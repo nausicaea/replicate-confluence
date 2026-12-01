@@ -63,7 +63,8 @@ from .constants import (
     NTFY_TOPIC_RE,
     REPLICA_DUMP,
 )
-from .jobs import DEFAULT_REMOTE_DIR, check_remote_dir
+from .jobs import DEFAULT_REMOTE_DIR, check_remote_dir, check_run_id
+from .journal import default_journal_dir
 from .notify import Notifier
 from .replicate import run_replicate
 from .retry import DEFAULT_RETRY_LIMIT, RetryLimitReached
@@ -126,6 +127,14 @@ def remote_directory(value: str) -> pathlib.PurePosixPath:
     """Accept only a safe absolute directory with two or more parts (argparse type)."""
     try:
         return check_remote_dir(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def run_id_type(value: str) -> str:
+    """Accept only a safe run ID (argparse type)."""
+    try:
+        return check_run_id(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
@@ -290,6 +299,23 @@ def _arg_parser() -> argparse.ArgumentParser:
         type=remote_directory,
         default=DEFAULT_REMOTE_DIR,
         help="directory on the test hosts for the lock and the run directories (job scripts, logs, status files)",
+    )
+
+    run.add_argument(
+        "--resume",
+        metavar="RUN_ID",
+        type=run_id_type,
+        default=None,
+        help="continue the run RUN_ID after a stop (for example, a restart of this computer): use the same command "
+        "line as the first attempt; the script does the safety checks again, stops Confluence again, finds the jobs "
+        "on the test hosts, and skips the complete steps",
+    )
+    run.add_argument(
+        "--journal-dir",
+        metavar="DIR",
+        type=pathlib.Path,
+        default=default_journal_dir(),
+        help="directory on this computer for the journals of the runs (for --resume)",
     )
 
     _add_ntfy_arguments(rep)

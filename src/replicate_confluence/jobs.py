@@ -130,11 +130,12 @@ class JobHost:
         error or with --resume), continue. If it has another run ID, stop.
         """
         base, run, lock = (shlex.quote(str(p)) for p in (self.base_dir, self.run_id, self.lock_path))
+        run_dir = shlex.quote(str(self.run_dir))
         output = self.remote.run_bash(
-            f"umask 077; mkdir -p {base}; mkdir -p {shlex.quote(str(self.run_dir))}; "
-            f"if ln -sn {run} {lock} 2>/dev/null; then echo acquired; "
+            f"umask 077; mkdir -p {base}; "
+            f"if ln -sn {run} {lock} 2>/dev/null; then mkdir -p {run_dir}; echo acquired; "
             f"else owner=$(readlink {lock} || true); "
-            f'if [ "$owner" = {run} ]; then echo held; else echo "locked $owner"; fi; fi',
+            f'if [ "$owner" = {run} ]; then mkdir -p {run_dir}; echo held; else echo "locked $owner"; fi; fi',
             capture=True,
         )
         if self.dry_run:
