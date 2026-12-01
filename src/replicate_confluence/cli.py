@@ -65,12 +65,15 @@ from .constants import (
 )
 from .notify import Notifier
 from .replicate import run_replicate
+from .retry import DEFAULT_RETRY_LIMIT, RetryLimitReached
 
 
 def describe_error(exc: BaseException) -> str:
     """Return a short text for the error that stopped the script."""
     if isinstance(exc, subprocess.CalledProcessError):
         return f"error: command failed with exit code {exc.returncode}: {shlex.join(map(str, exc.cmd))}"
+    if isinstance(exc, RetryLimitReached):
+        return f"error: {exc}"
     if isinstance(exc, KeyboardInterrupt):
         return "Stopped by the operator."
     if isinstance(exc, SystemExit):
@@ -145,6 +148,15 @@ def _add_common_arguments(parser: argparse._ActionsContainer) -> None:
         help="run the commands (without this option, the script only shows them)",
     )
     parser.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    parser.add_argument(
+        "--retry-limit",
+        metavar="SECONDS",
+        type=float,
+        default=DEFAULT_RETRY_LIMIT,
+        help="after a connection error, the script waits and tries again (the wait time increases up to 60 s); "
+        "it stops when the connection errors continue for longer than this time (sleep mode of the computer "
+        "does not count)",
+    )
 
 
 def _add_ntfy_arguments(parser: argparse.ArgumentParser) -> None:
@@ -392,7 +404,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             priority="high",
             tags=["x"],
         )
-        if isinstance(exc, (subprocess.CalledProcessError, KeyboardInterrupt)):
+        if isinstance(exc, (subprocess.CalledProcessError, RetryLimitReached, KeyboardInterrupt)):
             raise SystemExit(error) from exc
         raise
     notifier.send(

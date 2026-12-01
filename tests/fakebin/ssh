@@ -1,29 +1,122 @@
 #!/usr/bin/env python3
-"""Fake ssh: record the host and the command, and print canned output."""
-import json, os, sys
+"""Fake ssh: record each call, and give canned output or run the command locally.
+
+Environment:
+  FAKE_SSH_LOG         JSON lines: target, options, command, stdin, exit code, fault.
+  FAKE_SSH_STATE       directory for the fault counters.
+  FAKE_TEST_HOSTS      hosts that have the target marker file (comma-separated).
+  FAKE_SAME_HOST       "1": production sees the test host as itself.
+  FAKE_SETTINGS_HEX    HEX() of the global settings value.
+  FAKE_REMOTE_DIR      commands that contain this path run locally with bash, in
+                       FAKE_REMOTE_DIR/<host> (each host has its own directory).
+                       The stub tools in fakebin/tools come first on PATH.
+  FAKE_SSH_FAULTS      JSON list of rules. A rule matches a call if "match" is in
+                       the command (and "host" is the target host, if set):
+                         {"match": "...", "host": "...", "times": N,
+                          "when": "before" | "after", "delay": seconds}
+                       The first N matching calls fail with exit code 255.
+                       "before": the command does not run. "after": the command
+                       runs, but its output is lost. "delay" waits first.
+"""
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
 args = sys.argv[1:]
 i = 0
 while args[i].startswith("-"):
     i += 2 if args[i] in ("-o",) else 1
 target, command = args[i], args[i + 1]
+host = target.split("@")[1]
 stdin = "" if sys.stdin.isatty() else sys.stdin.read()
-with open(os.environ["FAKE_SSH_LOG"], "a") as log:
-    log.write(json.dumps({"target": target, "options": args[:i], "command": command, "stdin": stdin}) + "\n")
-same = os.environ.get("FAKE_SAME_HOST") == "1"
-if "confluence-replication-target" in command:
-    host = target.split("@")[1]
-    print("present" if host in os.environ.get("FAKE_TEST_HOSTS", "").split(",") else "absent")
-elif "machine-id" in command:
-    print("id-prod\nprod.example.com\n---\n" + ("id-prod\nprod.example.com" if same else "id-dev\ndev.example.com"))
-elif "FROM mysql.user" in stdin:
-    print("10.0.0.3\n%")
-elif "SHOW GRANTS" in stdin:
-    print("GRANT ALL PRIVILEGES ON `confluence`.* TO `confluence`@`10.0.0.3`")
-elif "information_schema.TABLES" in stdin:
-    print("PLUGIN_SETTING")
-elif "HEX(setting_value)" in stdin:
-    print(os.environ["FAKE_SETTINGS_HEX"])
-elif command.startswith("mysqldump"):
-    print("/*!50017 DEFINER=`confluence`@`10.0.0.1`*/ /*!50003 TRIGGER t BEFORE INSERT ON CONTENT FOR EACH ROW SET NEW.N = 1 */;;")
-elif "information_schema.TRIGGERS" in stdin:
-    print("TRIGGER\tt\tconfluence@10.0.0.3")
+
+
+def log(code: int, fault: str = "") -> None:
+    """Append the call to the log."""
+    with open(os.environ["FAKE_SSH_LOG"], "a") as f:
+        entry = {"target": target, "options": args[:i], "command": command, "stdin": stdin, "exit": code}
+        if fault:
+            entry["fault"] = fault
+        f.write(json.dumps(entry) + "\n")
+
+
+def fault() -> str:
+    """Return "before", "after" or "" for this call, and count it."""
+    rules = json.loads(os.environ.get("FAKE_SSH_FAULTS") or "[]")
+    state = pathlib.Path(os.environ.get("FAKE_SSH_STATE", "/nonexistent"))
+    for n, rule in enumerate(rules):
+        if rule["match"] not in command or rule.get("host", host) != host:
+            continue
+        time.sleep(float(rule.get("delay", 0)))
+        counter = state / f"rule-{n}"
+        count = int(counter.read_text()) if counter.exists() else 0
+        if count < int(rule.get("times", 1)):
+            counter.write_text(str(count + 1))
+            return str(rule.get("when", "before"))
+    return ""
+
+
+def canned() -> tuple[str, int]:
+    """Return the canned output and exit code for a command."""
+    same = os.environ.get("FAKE_SAME_HOST") == "1"
+    if "confluence-replication-target" in command:
+        return ("present" if host in os.environ.get("FAKE_TEST_HOSTS", "").split(",") else "absent") + "\n", 0
+    if "machine-id" in command:
+        other = "id-prod\nprod.example.com" if same else "id-dev\ndev.example.com"
+        return "id-prod\nprod.example.com\n---\n" + other + "\n", 0
+    if "FROM mysql.user" in stdin:
+        return "10.0.0.3\n%\n", 0
+    if "SHOW GRANTS" in stdin:
+        return "GRANT ALL PRIVILEGES ON `confluence`.* TO `confluence`@`10.0.0.3`\n", 0
+    if "information_schema.TABLES" in stdin:
+        return "PLUGIN_SETTING\n", 0
+    if "HEX(setting_value)" in stdin:
+        return os.environ["FAKE_SETTINGS_HEX"] + "\n", 0
+    if command.startswith("mysqldump"):
+        return (
+            "/*!50017 DEFINER=`confluence`@`10.0.0.1`*/ /*!50003 TRIGGER t BEFORE INSERT ON CONTENT "
+            "FOR EACH ROW SET NEW.N = 1 */;;\n",
+            0,
+        )
+    if "information_schema.TRIGGERS" in stdin:
+        return "TRIGGER\tt\tconfluence@10.0.0.3\n", 0
+    return "", 0
+
+
+def run_locally(capture: bool) -> tuple[str, int]:
+    """Run the command with the local bash, in the directory of the host."""
+    base = os.environ["FAKE_REMOTE_DIR"]
+    host_dir = os.path.join(base, host)
+    os.makedirs(host_dir, exist_ok=True)
+    env = dict(os.environ)
+    tools = pathlib.Path(__file__).parent / "tools"
+    env["PATH"] = f"{tools}{os.pathsep}{env['PATH']}"
+    env["FAKE_HOST"] = host
+    res = subprocess.run(
+        ["bash", "-c", command.replace(base, host_dir)],
+        input=stdin,
+        text=True,
+        env=env,
+        stdout=subprocess.PIPE if capture else None,
+    )
+    return (res.stdout or ""), res.returncode
+
+
+local = bool(os.environ.get("FAKE_REMOTE_DIR")) and os.environ["FAKE_REMOTE_DIR"] in command
+when = fault()
+if when == "before":
+    log(255, "before")
+    print(f"ssh: connect to host {host} port 22: Connection timed out (fake)", file=sys.stderr)
+    sys.exit(255)
+output, code = run_locally(capture=True) if local else canned()
+if when == "after":
+    log(255, "after")
+    print(f"Connection to {host} closed by remote host (fake)", file=sys.stderr)
+    sys.exit(255)
+log(code)
+sys.stdout.write(output)
+sys.exit(code)

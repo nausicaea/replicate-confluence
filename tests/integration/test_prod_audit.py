@@ -13,7 +13,9 @@ from replicate_confluence.constants import (
     BACKUP_DIR,
     CONFLUENCE_HOME,
     IDENTITY_COMMAND,
+    LOCAL_SSH_OPTIONS,
     PROD_SSH_OPTIONS,
+    REMOTE_EXIT_GUARD,
     REPLICA_DUMP,
     TARGET_MARKER_FILE,
 )
@@ -39,8 +41,10 @@ def host_of(entry: dict[str, Any]) -> str:
 
 
 def remote_words(entry: dict[str, Any]) -> list[str]:
-    """Return the words of the remote command."""
-    return shlex.split(entry["command"])
+    """Return the words of the remote command, without the exit code guard."""
+    command = entry["command"]
+    assert command.endswith(REMOTE_EXIT_GUARD), command
+    return shlex.split(command.removesuffix(REMOTE_EXIT_GUARD))
 
 
 def is_check(entry: dict[str, Any]) -> bool:
@@ -93,6 +97,7 @@ def test_full_run_production_read_only(fake_ssh: FakeSsh) -> None:
     assert error is None, error
     assert assert_production_read_only(entries) > 0
     assert {host_of(e) for e in entries} == {PROD, PROD_DB, DEV, DEV_DB}
+    assert all(e["options"] == LOCAL_SSH_OPTIONS for e in entries)
 
 
 def test_checks_before_first_change(fake_ssh: FakeSsh) -> None:

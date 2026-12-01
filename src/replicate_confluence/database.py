@@ -58,20 +58,22 @@ def import_db_dump(mysql: MySQL, dump: pathlib.PurePosixPath) -> None:
     """Import the gzip dump into the test database.
 
     pipefail makes a gunzip error fail the command. The exit code goes back
-    through SSH, so the script stops on an error.
+    through SSH, so the script stops on an error. The import is not safe to
+    run two times. Thus, do not try again after a connection error.
     """
     client = mysql.client_args() + ["--max_allowed_packet=384M"]
-    mysql.remote.run_bash(f"time gunzip -c {shlex.quote(str(dump))} | {shlex.join(client)}")
+    mysql.remote.run_bash(f"time gunzip -c {shlex.quote(str(dump))} | {shlex.join(client)}", retry=False)
 
 
 def delete_db_dump(remote: Remote, dump: pathlib.PurePosixPath) -> None:
     """Delete the copied dump on the test DB host.
 
     Delete only the copy (REPLICA_DUMP), never the nightly dumps of production.
+    "rm --force" makes the step safe to run two times.
     """
     if dump != REPLICA_DUMP:
         raise ValueError(f"refusing to delete {dump}: it is not the copied dump {REPLICA_DUMP}")
-    remote.run(["rm", "--verbose", "--", str(dump)])
+    remote.run(["rm", "--force", "--verbose", "--", str(dump)])
 
 
 def procedures_sql(definer: str) -> str:
