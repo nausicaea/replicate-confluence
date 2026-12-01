@@ -125,3 +125,47 @@ def test_invalid_values(ntfy: tuple[str, Received], monkeypatch: pytest.MonkeyPa
     with pytest.raises(SystemExit) as info:
         cli.main(["replicate", "-A", "--execute", *HOSTS])
     assert "bad/topic" not in str(info.value)
+
+
+@pytest.mark.parametrize(("codes", "posts", "delivered"), [([503, 429, 200], 3, True), ([400], 1, False)])
+def test_retries(
+    no_sleep: None, capsys: pytest.CaptureFixture[str], codes: list[int], posts: int, delivered: bool
+) -> None:
+    """Server errors (5xx, 429) try again; a client error (4xx) does not; the script never stops (rule 7)."""
+    answers = list(codes)
+    count = {"n": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        """ntfy server with the given answers."""
+
+        def log_message(self, *args: Any) -> None:
+            """Do not log."""
+
+        def do_POST(self) -> None:
+            """Answer with the next code."""
+            self.rfile.read(int(self.headers["Content-Length"]))
+            count["n"] += 1
+            self.send_response(answers.pop(0) if len(answers) > 1 else answers[0])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        Notifier(f"http://127.0.0.1:{srv.server_port}/t").send("x", "y")
+    finally:
+        srv.shutdown()
+    assert count["n"] == posts
+    assert ("WARNING" in capsys.readouterr().err) is not delivered
+
+
+def test_unreachable_server_tries_three_times(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreachable server: 3 attempts, then a warning."""
+    import time
+
+    waits: list[float] = []
+    monkeypatch.setattr(time, "sleep", waits.append)
+    Notifier("http://127.0.0.1:9/t").send("x", "y")
+    assert waits == [2.0, 4.0] and "WARNING" in capsys.readouterr().err

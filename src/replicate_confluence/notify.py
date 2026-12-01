@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -25,8 +27,10 @@ class Notifier:
     """Send notifications to an ntfy topic.
 
     If url is None, the notifier does nothing. In a dry run, it only shows
-    the notification. A failed notification shows a warning, but it does not
-    stop the script.
+    the notification. After a network error or a server error (HTTP 5xx or
+    429), the notifier tries again (attempts in total, with a wait time that
+    doubles). A failed notification shows a warning, but it does not stop the
+    script.
     """
 
     url: str | None
@@ -34,6 +38,8 @@ class Notifier:
     dry_run: bool = False
     timeout: float = 15.0
     opener: Callable[..., Any] = field(default=urllib.request.urlopen)
+    attempts: int = 3
+    first_wait: float = 2.0
 
     def send(self, title: str, message: str, *, priority: str = "default", tags: Sequence[str] = ()) -> None:
         """Publish the message with a title, a priority and tags."""
@@ -50,9 +56,17 @@ class Notifier:
             headers["Tags"] = ",".join(tags)
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        req = urllib.request.Request(self.url, data=data, method="POST", headers=headers)
-        try:
-            with self.opener(req, timeout=self.timeout) as response:
-                response.read()
-        except (urllib.error.URLError, OSError) as exc:
-            print(f"WARNING: cannot send the ntfy notification: {exc}", file=sys.stderr)
+        wait = self.first_wait
+        for attempt in range(1, self.attempts + 1):
+            req = urllib.request.Request(self.url, data=data, method="POST", headers=headers)
+            try:
+                with self.opener(req, timeout=self.timeout) as response:
+                    response.read()
+                return
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+                permanent = isinstance(exc, urllib.error.HTTPError) and exc.code < 500 and exc.code != 429
+                if permanent or attempt == self.attempts:
+                    print(f"WARNING: cannot send the ntfy notification: {exc}", file=sys.stderr)
+                    return
+                time.sleep(wait)
+                wait *= 2

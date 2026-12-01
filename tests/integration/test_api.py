@@ -194,3 +194,108 @@ def test_wrong_token(confluence: MockConfluence) -> None:
     bad = api_mod.ConfluenceApi(confluence.url, "wrong", dry_run=False)
     with pytest.raises(api_mod.ApiError, match="401"):
         api_mod.set_top_bar_colour(bad, "#FF3300")
+
+
+class FlakyOpener:
+    """An opener that gives network errors for selected requests.
+
+    rules: (method, path part, count, when). "before": the server does not
+    get the request. "after": the server gets the request, but the answer
+    is lost.
+    """
+
+    def __init__(self, rules: list[tuple[str, str, int, str]]) -> None:
+        """Keep the rules."""
+        self.rules: list[list[Any]] = [list(rule) for rule in rules]
+        self.errors = 0
+
+    def __call__(self, req: Any, **kwargs: Any) -> Any:
+        """Open the URL, or fail."""
+        import urllib.error
+        import urllib.request
+
+        for rule in self.rules:
+            method, part, count, when = rule
+            if req.get_method() == method and part in req.full_url and count > 0:
+                rule[2] = count - 1
+                self.errors += 1
+                if when == "after":
+                    with urllib.request.urlopen(req, **kwargs) as response:
+                        response.read()
+                raise urllib.error.URLError(ConnectionResetError("fake network error"))
+        return urllib.request.urlopen(req, **kwargs)
+
+
+def flaky_api(url: str, opener: FlakyOpener) -> api_mod.ConfluenceApi:
+    """Return an API client with the flaky opener and a fast retry policy."""
+    from replicate_confluence.retry import RetryPolicy
+
+    return api_mod.ConfluenceApi(
+        url, "secret-token", dry_run=False, opener=opener, retry_policy=RetryPolicy(first_wait=0, max_wait=0)
+    )
+
+
+def test_get_and_colour_retry(confluence: MockConfluence) -> None:
+    """GET requests and the colour PUT try again after network errors."""
+    opener = FlakyOpener(
+        [
+            ("GET", "/login.action", 2, "before"),
+            ("GET", "color-scheme", 2, "before"),
+            ("PUT", "color-scheme", 1, "after"),
+        ]
+    )
+    api = flaky_api(confluence.url, opener)
+    confluence.marker = TEST_INSTANCE_MARKER
+    api_mod.check_test_instance(api)
+    api_mod.set_top_bar_colour(api, "#FF3300")
+    assert confluence.scheme["colorSchemeModelLight"]["topBarColor"] == "#FF3300"
+    assert opener.errors == 5
+    assert len([e for e in confluence.log if e[0] == "PUT"]) == 2  # the colour PUT is safe to send two times
+
+
+def test_status_wait_continues_after_network_errors(confluence: MockConfluence) -> None:
+    """wait_until_running continues through network errors."""
+    opener = FlakyOpener([("GET", "/status", 3, "before")])
+    api_mod.wait_until_running(flaky_api(confluence.url, opener), 60)
+    assert opener.errors == 3
+
+
+@pytest.mark.parametrize(("answer", "puts"), [("", 1), ("retry", 2)])
+def test_license_not_sent_again_automatically(
+    confluence: MockConfluence, capsys: pytest.CaptureFixture[str], answer: str, puts: int
+) -> None:
+    """After a network error, the license is sent again only if the operator types "retry" (rule 5)."""
+    opener = FlakyOpener([("PUT", "paid-key/license", 1, "after")])
+    api = flaky_api(confluence.url, opener)
+    asked: list[str] = []
+
+    def ask(question: str) -> str:
+        """Record the question and give the answer."""
+        asked.append(question)
+        return answer
+
+    if puts == 1:
+        with pytest.raises(SystemExit, match=r"com\.example\.paid \(result not known\)"):
+            api_mod.install_app_licenses(api, ["com.example.paid"], prompt=lambda q: "AAAB-LICENSE", ask=ask)
+    else:
+        api_mod.install_app_licenses(api, ["com.example.paid"], prompt=lambda q: "AAAB-LICENSE", ask=ask)
+    assert len(asked) == 1
+    assert len([e for e in confluence.log if e[0] == "PUT"]) == puts
+    out = capsys.readouterr()
+    assert "AAAB-LICENSE" not in out.out + out.err
+
+
+def test_reindex_polls_and_unclear_post(confluence: MockConfluence, capsys: pytest.CaptureFixture[str]) -> None:
+    """Network errors in the polls and an unclear POST: the script waits for the new job; one POST only."""
+    opener = FlakyOpener([("POST", "/index/reindex", 1, "after"), ("GET", "/rebuildindex/latest/job", 3, "before")])
+    api_mod.reindex(flaky_api(confluence.url, opener), wait=True, timeout=60, poll=0)
+    assert confluence.job["progress"] == 100
+    assert len([e for e in confluence.log if e[0] == "POST"]) == 1
+    assert "waits for a new reindex job" in capsys.readouterr().err
+
+
+def test_unclear_post_without_wait_stops(confluence: MockConfluence) -> None:
+    """With --no-wait, an unclear POST stops the script with advice."""
+    opener = FlakyOpener([("POST", "/index/reindex", 1, "before")])
+    with pytest.raises(SystemExit, match="result is not known"):
+        api_mod.reindex(flaky_api(confluence.url, opener), wait=False, timeout=60, poll=0)
