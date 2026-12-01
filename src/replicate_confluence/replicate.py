@@ -5,9 +5,18 @@ from __future__ import annotations
 import argparse
 import datetime
 import pathlib
+import secrets
 import shlex
+import sys
 
-from .checks import check_definer_account, check_host_role, check_hosts_differ, check_target_is_other_host, resolve
+from .checks import (
+    check_definer_account,
+    check_host_role,
+    check_hosts_differ,
+    check_target_is_other_host,
+    check_tools,
+    resolve,
+)
 from .console import confirm, step
 from .constants import CONFLUENCE_HOME, DEFAULT_BANNER, PROD_SSH_OPTIONS, TARGET_MARKER_FILE
 from .database import (
@@ -16,29 +25,39 @@ from .database import (
     dump_path_for,
     fix_procedures,
     fix_triggers,
-    import_db_dump,
-    recreate_db,
+    recreate_and_import_db,
     report_foreign_definers,
 )
+from .jobs import JobHost, job_script, new_run_id
 from .remote import MySQL, Remote
 from .retry import RetryPolicy
 from .runner import Runner, dry_runner, subprocess_runner
 from .settings import update_global_settings
 
+# Tools that the jobs, the lock and the uploads need on the test hosts. flock
+# serialises the rsync receivers.
+TEST_HOST_TOOLS = ("tmux", "flock", "sha256sum")
 
-def wait_for_no_java(dev_app: Remote, timeout: int, java_user: str | None) -> None:
+
+def wait_for_no_java(dev_app: Remote, timeout: int, java_user: str | None, jobs: JobHost | None = None) -> None:
     """Stop the script if a java process still runs on the test Confluence host.
 
     "systemctl stop" can return before the JVM stops (for example, after the
-    stop timeout of the unit). Thus, wait until no java process runs.
+    stop timeout of the unit). Thus, wait until no java process runs. With a
+    job runner, the wait is a tmux job. Each process of the script uses a new
+    job name, so that --resume examines the host again.
     """
     pgrep = ["pgrep", "--exact"] + (["--euid", java_user] if java_user else []) + ["java"]
     pgrep_cmd = shlex.join(pgrep)
-    dev_app.run_bash(
+    script = (
         f"for _ in $(seq {int(timeout)}); do {pgrep_cmd} >/dev/null || exit 0; sleep 1; done; "
         'echo "Java is still running. Stop Confluence, then try again:" >&2; '
         f"{shlex.join(pgrep[:1] + ['--list-full'] + pgrep[1:])} >&2; exit 1"
     )
+    if jobs is None:
+        dev_app.run_bash(script)
+    else:
+        jobs.run(f"java-wait-{secrets.token_hex(2)}", job_script(script))
 
 
 def sync_directory(prod: Remote, dev_host: str, path: pathlib.PurePosixPath, *, rsync_dry_run: bool = False) -> None:
@@ -87,12 +106,24 @@ def run_replicate(args: argparse.Namespace) -> None:
     prod_app = remote(args.prod, args.forward_agent)
     prod_db = remote(args.prod_db, args.forward_agent)
     dev_app = remote(args.dev)
-    dev_mysql = MySQL(remote(args.dev_db), args.db_admin_user, args.database_name)
+    dev_db = remote(args.dev_db)
 
     # An rsync dry run without -D changes nothing on the test host. Then it is
-    # not necessary to stop Confluence or to ask for confirmation.
+    # not necessary to stop Confluence, to ask for confirmation, or to make a
+    # lock and a run directory.
     changes_test = args.database or not args.rsync_dry_run
     copy_verb = "Compare (rsync dry run)" if args.rsync_dry_run else "Copy"
+
+    run_id = new_run_id()
+    test_jobs: list[JobHost] = []
+    dev_jobs = db_jobs = None
+    if changes_test:
+        dev_jobs = JobHost(dev_app, args.remote_dir, run_id, dry_run=dry_run)
+        test_jobs.append(dev_jobs)
+        if args.database:
+            db_jobs = JobHost(dev_db, args.remote_dir, run_id, dry_run=dry_run)
+            test_jobs.append(db_jobs)
+    dev_mysql = MySQL(dev_db, args.db_admin_user, args.database_name, jobs=db_jobs)
 
     if dry_run:
         print("# Dry run: the script shows the commands. Use --execute to run them.")
@@ -101,6 +132,8 @@ def run_replicate(args: argparse.Namespace) -> None:
         if args.database:
             targets.append(f"database '{args.database_name}' on {args.dev_db}")
         confirm("This overwrites " + " and ".join(targets) + ".")
+    if test_jobs:
+        print(f"Run ID: {run_id}")
 
     step(f"Make sure that the hosts have the correct role ({TARGET_MARKER_FILE})")
     uses_app = args.attachments or args.keys
@@ -108,7 +141,7 @@ def run_replicate(args: argparse.Namespace) -> None:
         (prod_app, False, uses_app),
         (prod_db, False, args.database),
         (dev_app, True, True),
-        (dev_mysql.remote, True, args.database),
+        (dev_db, True, args.database),
     ):
         if used:
             check_host_role(remote_host, is_test, dry_run)
@@ -125,13 +158,56 @@ def run_replicate(args: argparse.Namespace) -> None:
         step(f"Make sure that {args.dev_db} is not {args.prod_db} (seen from {args.prod_db})")
         check_target_is_other_host(prod_db, args.dev_db, dry_run)
 
-    if changes_test:
+    if test_jobs:
+        step("Make sure that the test hosts have the necessary tools")
+        for jobs in test_jobs:
+            check_tools(jobs.remote, TEST_HOST_TOOLS, dry_run)
+
+        # All safety checks are complete. The lock is the first change.
+        step(f"Take the lock on the test hosts ({args.remote_dir}/lock)")
+        for jobs in test_jobs:
+            jobs.acquire_lock()
+
+    try:
+        _replicate_steps(args, prod_app, prod_db, dev_app, dev_mysql, dev_jobs, dev_definer_host, banner, copy_verb)
+    except BaseException:
+        if test_jobs and not dry_run:
+            _show_failure_help(test_jobs)
+        raise
+
+    if test_jobs:
+        step("Clean up the test hosts (tmux sessions, run directory, lock)")
+        for jobs in test_jobs:
+            jobs.cleanup()
+
+    if dry_run:
+        print("\n# Dry run complete.")
+    elif changes_test:
+        print("\nDone. Confluence is stopped. Start it, then run the post-start command.")
+    else:
+        print("\nDone. The rsync dry run changed nothing.")
+
+
+def _replicate_steps(
+    args: argparse.Namespace,
+    prod_app: Remote,
+    prod_db: Remote,
+    dev_app: Remote,
+    dev_mysql: MySQL,
+    dev_jobs: JobHost | None,
+    dev_definer_host: str,
+    banner: str | None,
+    copy_verb: str,
+) -> None:
+    """Do the steps that change the test hosts (after the checks and the lock)."""
+    dry_run = not args.execute
+    if dev_jobs is not None:
         if args.stop_service:
             step(f"Stop {args.service} on {args.dev}")
             dev_app.run(["systemctl", "stop", args.service])
 
         step(f"Make sure that no java process runs on {args.dev}")
-        wait_for_no_java(dev_app, args.stop_timeout, args.java_user)
+        wait_for_no_java(dev_app, args.stop_timeout, args.java_user, dev_jobs)
 
     if args.attachments:
         step(f"{copy_verb} the attachments")
@@ -148,11 +224,8 @@ def run_replicate(args: argparse.Namespace) -> None:
         step(f"Copy the dump {src_dump}")
         dest_dump = copy_db_dump(prod_db, args.dev_db, src_dump)
 
-        step("Drop and create the test database")
-        recreate_db(dev_mysql)
-
-        step("Import the dump")
-        import_db_dump(dev_mysql, dest_dump)
+        step("Drop and create the test database, then import the dump")
+        recreate_and_import_db(dev_mysql, dest_dump)
 
         if args.delete_dump:
             step(f"Delete the copied dump {dest_dump}")
@@ -170,9 +243,17 @@ def run_replicate(args: argparse.Namespace) -> None:
         step("Examine the definers")
         report_foreign_definers(dev_mysql, dev_definer, dry_run)
 
-    if dry_run:
-        print("\n# Dry run complete.")
-    elif changes_test:
-        print("\nDone. Confluence is stopped. Start it, then run the post-start command.")
-    else:
-        print("\nDone. The rsync dry run changed nothing.")
+
+def _show_failure_help(test_jobs: list[JobHost]) -> None:
+    """Show where the logs are, and how to continue or to remove the lock."""
+    first = test_jobs[0]
+    lines = [
+        "",
+        f"The run {first.run_id} stopped. Jobs that run on the test hosts continue. The logs stay on the test hosts:",
+    ]
+    lines += [f"  {jobs.describe_logs()}" for jobs in test_jobs]
+    lines += [
+        "The lock stays on the test hosts. A new run stops at the lock. To remove it:",
+        *(f"  ssh {jobs.remote.target} rm {jobs.lock_path}" for jobs in test_jobs),
+    ]
+    print("\n".join(lines), file=sys.stderr, flush=True)

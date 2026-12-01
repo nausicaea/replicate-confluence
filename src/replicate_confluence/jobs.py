@@ -7,7 +7,7 @@ and then polls its status. Each job writes to files in the run directory:
     <remote dir>/<run ID>/<step>.sh       the job script
     <remote dir>/<run ID>/<step>.log      the output of the job
     <remote dir>/<run ID>/<step>.status   the exit code (when the job is complete)
-    <remote dir>/<run ID>/<step>.claim/   made when the job starts (only once)
+    <remote dir>/<run ID>/<step>.claim    made when the job starts (only once)
 
 The lock is the symbolic link <remote dir>/lock. It points to the run ID.
 """
@@ -44,6 +44,11 @@ def new_run_id(now: datetime.datetime | None = None) -> str:
     """Return a new run ID: date, time and 4 random hex digits."""
     now = now or datetime.datetime.now()
     return f"{now:%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
+
+
+def job_script(body: str) -> str:
+    """Return a job script: bash with errexit and pipefail, then the body."""
+    return "set -o errexit -o pipefail\n" + body.rstrip("\n") + "\n"
 
 
 def check_run_id(value: str) -> str:
@@ -89,7 +94,8 @@ class JobHost:
     base_dir: pathlib.PurePosixPath
     run_id: str
     dry_run: bool = False
-    poll_interval: float = 5.0
+    poll_interval: float = 10.0
+    restart_failed: bool = False
     sleep: Callable[[float], None] = field(default=lambda seconds: time.sleep(seconds))
 
     def __post_init__(self) -> None:
@@ -195,16 +201,27 @@ class JobHost:
         """Start the job in a detached tmux session, if it does not exist yet.
 
         Return True if this call started the job. Return False if the job was
-        already started (it runs or it is complete). The claim directory
-        (mkdir is atomic) makes sure that only one attempt starts the job,
-        also after a connection error.
+        already started (it runs or it is complete).
+
+        The claim is a symbolic link to a token of this call (ln is atomic).
+        Thus, only one attempt starts the job, also when the script tries
+        again after a connection error. With restart_failed (--resume), a job
+        that failed or stopped without a result starts again; its old files
+        get the name <step>.failed-<time>.*.
         """
         if not STEP_RE.match(step):
             raise ValueError(f"not a safe step name: {step!r}")
         digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
+        token = secrets.token_hex(8)
         s = shlex.quote(step)
         session = shlex.quote(self.session(step))
         job = f"bash {step}.sh > {step}.log 2>&1; echo $? > {step}.status.tmp; mv -f {step}.status.tmp {step}.status"
+        archive = (
+            "n=$(date +%Y%m%d-%H%M%S); "
+            f"for x in sh log status; do if [ -e {s}.$x ]; then mv -f {s}.$x {s}.failed-$n.$x; fi; done; "
+            f"rm -f {s}.claim; "
+        )
+        exists = "cat > /dev/null; echo exists; exit 0"
         output = self.remote.run(
             [
                 "bash",
@@ -216,14 +233,19 @@ class JobHost:
                 # Ignore SIGHUP and SIGPIPE: after a connection error, the
                 # start script continues to its end.
                 f"trap '' HUP PIPE; umask 077; cd {shlex.quote(str(self.run_dir))}; "
-                f"if [ -e {s}.status ] || [ -d {s}.claim ]; then cat > /dev/null; echo exists; exit 0; fi; "
+                f'if [ "$(readlink {s}.claim 2>/dev/null)" = {token} ]; then {exists}; fi; '
+                f'if [ -e {s}.status ] && [ "$(cat {s}.status)" = 0 ]; then {exists}; fi; '
+                f"if {self._tmux()} has-session -t ={session} 2>/dev/null; then {exists}; fi; "
+                f"if [ -e {s}.status ] || [ -L {s}.claim ]; then "
+                + (archive if self.restart_failed else f"{exists}; ")
+                + "fi; "
                 f'tmp={s}.sh.$$.tmp; cat > "$tmp"; '
                 f'if ! echo "{digest}  $tmp" | sha256sum --check --status; then '
                 f'rm -f "$tmp"; echo "error: incomplete job script for {step}" >&2; exit 3; fi; '
-                f"if mkdir {s}.claim 2>/dev/null; then "
+                f"if ln -sn {token} {s}.claim 2>/dev/null; then "
                 f'mv -f "$tmp" {s}.sh; '
                 f"{self._tmux()} new-session -d -s {session} -c {shlex.quote(str(self.run_dir))} "
-                f"{shlex.quote(job)} || {{ rmdir {s}.claim; exit 4; }}; echo started; "
+                f"{shlex.quote(job)} || {{ rm -f {s}.claim; exit 4; }}; echo started; "
                 f'else rm -f "$tmp"; echo exists; fi',
             ],
             input=script,
@@ -236,7 +258,12 @@ class JobHost:
         return started
 
     def status(self, step: str, offset: int = 0) -> JobStatus:
-        """Return the status of the job, and the log from the byte offset (read only)."""
+        """Return the status of the job, and the log from the byte offset (read only).
+
+        In a dry run, return "absent" and run nothing.
+        """
+        if self.dry_run:
+            return JobStatus("absent", None, 0, "", offset)
         s = shlex.quote(step)
         session = shlex.quote(self.session(step))
         output = self.remote.run_bash(
@@ -245,7 +272,7 @@ class JobHost:
             f"if [ -e {s}.status ]; then state=done; rc=$(cat {s}.status); "
             f"elif {self._tmux()} has-session -t ={session} 2>/dev/null; then state=running; "
             f"elif [ -e {s}.status ]; then state=done; rc=$(cat {s}.status); "
-            f"elif [ -d {s}.claim ]; then state=lost; "
+            f"elif [ -L {s}.claim ]; then state=lost; "
             "else state=absent; fi; "
             f"size=$(stat -c %s {s}.log 2>/dev/null || echo 0); "
             'echo "state=$state rc=$rc size=$size"; '
@@ -255,8 +282,6 @@ class JobHost:
             capture=True,
             quiet=True,
         )
-        if self.dry_run:
-            return JobStatus("absent", None, 0, "", offset)
         header, _, log = output.partition("\n")
         fields = dict(item.split("=", 1) for item in header.split() if "=" in item)
         size = int(fields.get("size") or 0)
@@ -264,9 +289,9 @@ class JobHost:
         next_offset = min(size, offset + LOG_CHUNK_BYTES) if size > offset else offset
         return JobStatus(fields.get("state", "absent"), int(rc) if rc.strip() else None, size, log, next_offset)
 
-    def exists(self, step: str) -> bool:
-        """Return True if the job was started before (it runs, or it is complete)."""
-        return not self.dry_run and self.status(step, offset=1 << 62).state != "absent"
+    def state(self, step: str) -> JobStatus:
+        """Return the status of the job, without the log."""
+        return self.status(step, offset=1 << 62)
 
     def wait(self, step: str) -> None:
         """Poll the job until it is complete. Show its new log lines.
@@ -277,6 +302,8 @@ class JobHost:
             return
         offset = 0
         lost = 0
+        # Poll short jobs quickly: the wait starts at 0.25 s and doubles up to poll_interval.
+        wait = min(0.25, self.poll_interval)
         while True:
             st = self.status(step, offset)
             if st.log:
@@ -300,7 +327,8 @@ class JobHost:
                 )
             if offset < st.log_size:
                 continue  # more log to show
-            self.sleep(self.poll_interval)
+            self.sleep(wait)
+            wait = min(wait * 2, self.poll_interval)
 
     def run(self, step: str, script: str) -> None:
         """Start the job only once, and wait until it is complete."""

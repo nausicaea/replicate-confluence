@@ -107,7 +107,7 @@ def test_lost_job(remote_dirs: RemoteDirs) -> None:
     """A job with a claim, but no session and no status (host restart), stops the script."""
     jobs = job_host(remote_dirs)
     jobs.acquire_lock()
-    (remote_dirs.host(DEV) / "run-1" / "gone.claim").mkdir()
+    (remote_dirs.host(DEV) / "run-1" / "gone.claim").symlink_to("old-token")
     with pytest.raises(JobFailed, match="stopped without a result"):
         jobs.wait("gone")
 

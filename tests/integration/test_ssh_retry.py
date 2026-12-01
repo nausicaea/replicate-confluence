@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 
 import pytest
-from conftest import DEV, DEV_DB, PROD, PROD_DB, FakeSsh
+from conftest import DEV, DEV_DB, PROD, PROD_DB, FakeSsh, RemoteDirs
 
 from replicate_confluence import cli
 
-ARGV = ["replicate", "-A", "-K", "-D", "--execute", "--yes", PROD, PROD_DB, DEV, DEV_DB]
+OPTIONS = ["replicate", "-A", "-K", "-D", "--execute", "--yes"]
+HOSTS = [PROD, PROD_DB, DEV, DEV_DB]
 
 
 @pytest.fixture
@@ -20,7 +21,9 @@ def instant_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(time, "sleep", lambda _s: None)
 
 
-def test_read_only_checks_retry(fake_ssh: FakeSsh, monkeypatch: pytest.MonkeyPatch, instant_retry: None) -> None:
+def test_read_only_checks_retry(
+    fake_ssh: FakeSsh, remote_dirs: RemoteDirs, monkeypatch: pytest.MonkeyPatch, instant_retry: None
+) -> None:
     """Connection errors in the checks: the script tries again and completes."""
     faults = [
         {"match": "confluence-replication-target", "times": 3},
@@ -28,7 +31,7 @@ def test_read_only_checks_retry(fake_ssh: FakeSsh, monkeypatch: pytest.MonkeyPat
         {"match": "rsync", "times": 2, "when": "after"},
     ]
     monkeypatch.setenv("FAKE_SSH_FAULTS", json.dumps(faults))
-    cli.main(ARGV)
+    cli.main([*OPTIONS, "--remote-dir", str(remote_dirs.base), *HOSTS])
     entries = fake_ssh.entries()
     assert sum(1 for e in entries if e.get("fault")) == 7
     assert entries[-1]["exit"] == 0
@@ -42,7 +45,7 @@ def test_retry_limit(fake_ssh: FakeSsh, monkeypatch: pytest.MonkeyPatch, instant
 
     monkeypatch.setattr(time, "monotonic", lambda: float(next(clock)))
     with pytest.raises(SystemExit, match="connection error for more than 600 s"):
-        cli.main([*ARGV[:-4], "--retry-limit", "600", *ARGV[-4:]])
+        cli.main([*OPTIONS, "--retry-limit", "600", *HOSTS])
     assert not any("systemctl" in e["command"] for e in fake_ssh.entries())
 
 
@@ -50,4 +53,4 @@ def test_remote_error_is_not_retried(fake_ssh: FakeSsh, monkeypatch: pytest.Monk
     """A remote exit code other than 255 stops the script at once."""
     monkeypatch.setenv("FAKE_TEST_HOSTS", "")
     with pytest.raises(SystemExit, match="does not have"):
-        cli.main(ARGV)
+        cli.main([*OPTIONS, *HOSTS])

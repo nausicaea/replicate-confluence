@@ -123,7 +123,10 @@ def update_global_settings(
     banner: str | None,
     dry_run: bool,
 ) -> None:
-    """Set the base URL and the custom HTML banner in the test database."""
+    """Set the base URL and the custom HTML banner in the test database.
+
+    The edit is safe to run two times: a second edit finds no change.
+    """
     if dry_run:
         print(
             f"# (dry run) Read {SETTINGS_NAMESPACE}/{SETTINGS_KEY} from PLUGIN_SETTING, "
@@ -132,6 +135,8 @@ def update_global_settings(
             + (" and the banner" if banner else "")
             + " to afterBodyStart, then write it back."
         )
+        return
+    if mysql.job_was_started("settings"):
         return
 
     table = find_plugin_setting_table(mysql)
@@ -146,6 +151,6 @@ def update_global_settings(
     if not changes:
         print("The global settings are already correct.")
         return
-    mysql.execute(f"UPDATE `{table}` SET setting_value = {sql_utf8_literal(new_raw)} {where};\n")
+    mysql.apply("settings", f"UPDATE `{table}` SET setting_value = {sql_utf8_literal(new_raw)} {where};\n")
     for change in changes:
         print("Changed " + change)

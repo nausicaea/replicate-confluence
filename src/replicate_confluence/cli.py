@@ -63,6 +63,7 @@ from .constants import (
     NTFY_TOPIC_RE,
     REPLICA_DUMP,
 )
+from .jobs import DEFAULT_REMOTE_DIR, check_remote_dir
 from .notify import Notifier
 from .replicate import run_replicate
 from .retry import DEFAULT_RETRY_LIMIT, RetryLimitReached
@@ -119,6 +120,14 @@ def base_url(value: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise argparse.ArgumentTypeError(f"not a valid base URL: {value!r}")
     return value.rstrip("/")
+
+
+def remote_directory(value: str) -> pathlib.PurePosixPath:
+    """Accept only a safe absolute directory with two or more parts (argparse type)."""
+    try:
+        return check_remote_dir(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def ntfy_topic(value: str) -> str:
@@ -275,6 +284,13 @@ def _arg_parser() -> argparse.ArgumentParser:
         help="file with the HTML to put at the start of the body (if not set: the built-in DEV banner)",
     )
     db.add_argument("--no-banner", action="store_true", help="do not add a banner")
+
+    run.add_argument(
+        "--remote-dir",
+        type=remote_directory,
+        default=DEFAULT_REMOTE_DIR,
+        help="directory on the test hosts for the lock and the run directories (job scripts, logs, status files)",
+    )
 
     _add_ntfy_arguments(rep)
 

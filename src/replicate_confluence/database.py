@@ -17,6 +17,7 @@ from .constants import (
     PROD_SSH_OPTIONS,
     REPLICA_DUMP,
 )
+from .jobs import job_script
 from .remote import MySQL, Remote
 
 
@@ -45,24 +46,37 @@ def copy_db_dump(prod_db: Remote, dev_db_host: str, src_path: pathlib.PurePosixP
     return REPLICA_DUMP
 
 
-def recreate_db(mysql: MySQL) -> None:
-    """Drop the test database and create it again, empty."""
-    db = mysql.database
-    mysql.execute(
-        f"DROP DATABASE IF EXISTS `{db}`;\nCREATE DATABASE `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;\n",
-        use_database=False,
+def recreate_db_sql(database: str) -> str:
+    """Return the SQL that drops the test database and creates it again, empty."""
+    return (
+        f"DROP DATABASE IF EXISTS `{database}`;\n"
+        f"CREATE DATABASE `{database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;\n"
     )
 
 
-def import_db_dump(mysql: MySQL, dump: pathlib.PurePosixPath) -> None:
-    """Import the gzip dump into the test database.
+def recreate_and_import_db(mysql: MySQL, dump: pathlib.PurePosixPath) -> None:
+    """Drop and create the test database, then import the gzip dump.
 
-    pipefail makes a gunzip error fail the command. The exit code goes back
-    through SSH, so the script stops on an error. The import is not safe to
-    run two times. Thus, do not try again after a connection error.
+    pipefail makes a gunzip error fail the command. With a job runner, both
+    parts are one tmux job ("db-import"). Thus, if the job must run again
+    (--resume after a failure), it starts again with an empty database.
+    Without a job runner, the import runs through SSH and is not tried again
+    after a connection error (it is not safe to run two times).
     """
-    client = mysql.client_args() + ["--max_allowed_packet=384M"]
-    mysql.remote.run_bash(f"time gunzip -c {shlex.quote(str(dump))} | {shlex.join(client)}", retry=False)
+    client = [*mysql.client_args(), "--max_allowed_packet=384M"]
+    import_command = f"time gunzip -c {shlex.quote(str(dump))} | {shlex.join(client)}"
+    if mysql.jobs is None:
+        mysql.execute(recreate_db_sql(mysql.database), use_database=False)
+        mysql.remote.run_bash(import_command, retry=False)
+        return
+    admin = shlex.join(mysql.client_args(use_database=False))
+    script = job_script(
+        f'echo "Drop and create the database {mysql.database}."\n'
+        f"{admin} <<'SQL'\n{recreate_db_sql(mysql.database)}SQL\n"
+        f'echo "Import {dump}."\n'
+        f"{import_command}\n"
+    )
+    mysql.jobs.run("db-import", script)
 
 
 def delete_db_dump(remote: Remote, dump: pathlib.PurePosixPath) -> None:
@@ -95,7 +109,7 @@ def procedures_sql(definer: str) -> str:
 
 def fix_procedures(mysql: MySQL, definer: str) -> None:
     """Create the "denormalised permissions" procedures again with the test definer."""
-    mysql.execute(procedures_sql(definer))
+    mysql.apply("procedures", procedures_sql(definer))
 
 
 def rewrite_definers(sql: str, new_definer: str) -> tuple[str, collections.Counter[str]]:
@@ -122,8 +136,11 @@ def fix_triggers(mysql: MySQL, new_definer: str, dry_run: bool) -> None:
 
     This is the trigger step of the Atlassian article "Rebuild Confluence
     procedures and triggers in a MySQL database", with the same mysqldump
-    options.
+    options. The new trigger dump has DROP TRIGGER statements: it is safe to
+    import two times.
     """
+    if not dry_run and mysql.job_was_started("triggers"):
+        return
     dump = mysql.remote.run(
         [
             "mysqldump",
@@ -140,7 +157,7 @@ def fix_triggers(mysql: MySQL, new_definer: str, dry_run: bool) -> None:
     )
     if dry_run:
         print(f"# (dry run) In the trigger dump, change every other definer to {new_definer}, then import it.")
-        mysql.execute(f"-- trigger dump with DEFINER={new_definer}")
+        mysql.apply("triggers", f"-- trigger dump with DEFINER={new_definer}")
         return
 
     new_dump, replaced = rewrite_definers(dump, new_definer)
@@ -149,7 +166,7 @@ def fix_triggers(mysql: MySQL, new_definer: str, dry_run: bool) -> None:
         return
     for old_definer, count in sorted(replaced.items()):
         print(f"Changing {count} trigger definer(s) from {old_definer} to {new_definer}.")
-    mysql.execute(new_dump)
+    mysql.apply("triggers", new_dump)
 
 
 def report_foreign_definers(mysql: MySQL, expected_definer: str, dry_run: bool) -> None:

@@ -118,3 +118,20 @@ def check_hosts_differ(prod_hosts: Sequence[str], dev_hosts: Sequence[str]) -> N
                 raise SystemExit(f"error: the test host {dev} is the production host {prod} ({dev_address}).")
         if ipaddress.ip_address(dev_address).is_loopback:
             raise SystemExit(f"error: the test host {dev} resolves to a loopback address.")
+
+
+def check_tools(remote: Remote, tools: Sequence[str], dry_run: bool) -> None:
+    """Stop if a tool that the script needs is not installed on the host (read only)."""
+    names = " ".join(shlex.quote(tool) for tool in tools)
+    output = remote.run_bash(
+        f'missing=; for t in {names}; do command -v "$t" >/dev/null || missing="$missing $t"; done; '
+        'echo "missing:$missing"',
+        capture=True,
+    )
+    if dry_run:
+        return
+    missing = output.strip().removeprefix("missing:").split()
+    if missing:
+        raise SystemExit(
+            f"error: {remote.host} does not have these tools: {', '.join(missing)}. Install them. Nothing was changed."
+        )
