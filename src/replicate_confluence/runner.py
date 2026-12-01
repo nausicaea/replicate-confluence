@@ -65,6 +65,6 @@ def dry_runner(
     """Show the command and its standard input, but do not run the command."""
     line = "+ " + shlex.join(args)
     if input is not None:
-        line += " <<'SQL'\n" + input.rstrip("\n") + "\nSQL"
+        line += " <<'EOF'\n" + input.rstrip("\n") + "\nEOF"
     print(line, flush=True)
     return ""

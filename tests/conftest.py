@@ -113,3 +113,42 @@ def no_sleep(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     yield
+
+
+@dataclass
+class RemoteDirs:
+    """The local directories that act as the remote directories of the fake hosts."""
+
+    base: pathlib.Path
+    tools_log: pathlib.Path
+
+    def host(self, host: str) -> pathlib.Path:
+        """Return the directory of the host (FAKE_REMOTE_DIR/<host>)."""
+        return self.base / host
+
+    def tools(self) -> list[dict[str, Any]]:
+        """Return the calls of the stub tools (mysql, gunzip, pgrep) in the jobs."""
+        if not self.tools_log.exists():
+            return []
+        return [json.loads(line) for line in self.tools_log.read_text().splitlines()]
+
+
+@pytest.fixture
+def remote_dirs(fake_ssh: FakeSsh, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RemoteDirs]:
+    """Run the commands in the remote directory locally, with a private tmux server."""
+    if not shutil.which("tmux"):
+        pytest.skip("tmux is not installed")
+    import tempfile
+
+    base = tmp_path / "remote"
+    base.mkdir()
+    # A short directory: the path of a tmux socket must be shorter than about 100 characters.
+    tmux_dir = tempfile.mkdtemp(prefix="rc-tmux-")
+    monkeypatch.setenv("FAKE_REMOTE_DIR", str(base))
+    monkeypatch.setenv("TMUX_TMPDIR", tmux_dir)
+    monkeypatch.delenv("TMUX", raising=False)
+    tools_log = tmp_path / "tools.log"
+    monkeypatch.setenv("FAKE_TOOLS_LOG", str(tools_log))
+    yield RemoteDirs(base, tools_log)
+    subprocess.run(["tmux", "-L", "replicate_confluence", "kill-server"], capture_output=True, env=dict(os.environ))
+    shutil.rmtree(tmux_dir, ignore_errors=True)
