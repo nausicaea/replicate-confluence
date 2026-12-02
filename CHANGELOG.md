@@ -1,3 +1,10 @@
+## v0.3.1 (2026-12-02)
+
+### Fix
+
+- redact sensitive host information from ntfy notifications #3
+- remove the host names from the ntfy notifications
+
 ## v0.3.0 (2026-12-02)
 
 ### Feat
