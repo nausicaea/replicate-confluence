@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
+import ipaddress
+import re
+import socket
 import sys
 import time
 import urllib.error
@@ -13,6 +17,67 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .constants import NTFY_MAX_MESSAGE_BYTES
+
+# IPv4 and IPv6 addresses (IPv6: two or more groups with ":").
+IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+IPV6_RE = re.compile(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])")
+HOST_CHARS = r"[A-Za-z0-9-]"
+
+
+@dataclass
+class Redactor:
+    """Remove host names and addresses from the text of a notification.
+
+    ntfy notifications are not encrypted end to end: the ntfy server and
+    anybody who knows the topic can read them. Thus, a notification must not
+    show the hosts. The redactor replaces each known host (also user@host)
+    with its role, each other name in the domains of the known hosts with
+    "<host>", and each IP address with "<address>".
+    """
+
+    hosts: dict[str, str] = field(default_factory=dict)  # host name or address -> role
+    resolve: bool = True
+
+    def __post_init__(self) -> None:
+        """Add the addresses of the known hosts, and make the patterns."""
+        names = dict(self.hosts)
+        if self.resolve:
+            for host, role in self.hosts.items():
+                with contextlib.suppress(OSError):
+                    names.setdefault(socket.gethostbyname(host), role)
+        # The longest names first, so that "dev.example.com" is replaced before "dev".
+        self._names = sorted(names.items(), key=lambda item: len(item[0]), reverse=True)
+        domains = set()
+        for host in self.hosts:
+            if not _is_address(host) and host.count(".") >= 2:
+                domains.add(host.split(".", 1)[1].lower())
+        self._domain_re = (
+            re.compile(
+                rf"(?<![\w.-])(?:{HOST_CHARS}+\.)+(?:{'|'.join(re.escape(d) for d in sorted(domains))})(?![\w-])",
+                re.IGNORECASE,
+            )
+            if domains
+            else None
+        )
+
+    def __call__(self, text: str) -> str:
+        """Return the text without host names and addresses."""
+        for name, role in self._names:
+            pattern = rf"(?<![\w.-])(?:[\w.-]+@)?{re.escape(name)}(?![\w-]|\.\w)"
+            text = re.sub(pattern, role, text, flags=re.IGNORECASE)
+        if self._domain_re is not None:
+            text = self._domain_re.sub("<host>", text)
+        text = IPV4_RE.sub("<address>", text)
+        return IPV6_RE.sub(lambda m: "<address>" if _is_address(m.group(0)) else m.group(0), text)
+
+
+def _is_address(value: str) -> bool:
+    """Return True if the value is an IP address."""
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 
 def ntfy_header(value: str) -> str:
@@ -38,13 +103,19 @@ class Notifier:
     dry_run: bool = False
     timeout: float = 15.0
     opener: Callable[..., Any] = field(default=urllib.request.urlopen)
+    redact: Callable[[str], str] = field(default=lambda text: text)
     attempts: int = 3
     first_wait: float = 2.0
 
     def send(self, title: str, message: str, *, priority: str = "default", tags: Sequence[str] = ()) -> None:
-        """Publish the message with a title, a priority and tags."""
+        """Publish the message with a title, a priority and tags.
+
+        The redactor removes host names and addresses from the title and the
+        message first.
+        """
         if not self.url:
             return
+        title, message = self.redact(title), self.redact(message)
         if self.dry_run:
             print(f"# (dry run) ntfy {self.url}: [{priority}] {title}: {message}")
             return

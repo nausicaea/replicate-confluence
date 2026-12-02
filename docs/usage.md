@@ -84,7 +84,7 @@ These options are the same for both commands.
 | `--ntfy-server-env VAR` | `NTFY_SERVER` | The environment variable with the ntfy server URL. If it is not set, the tool uses `https://ntfy.sh`. |
 | `--ntfy-token-env VAR` | `NTFY_TOKEN` | The environment variable with an ntfy access token. The tool uses it only if it is set. |
 
-The topic name is like a password: anybody who knows it can read the notifications. After a network error or a server error (HTTP 5xx or 429), the tool tries 3 times in total. Then it shows a warning and continues.
+The topic name is like a password: anybody who knows it can read the notifications. The notifications are not encrypted end to end: the ntfy server can read them too. Thus, a notification does not name the hosts. It shows the command, the actions, the duration, the run ID (after a failure) and the error. In the error, the tool replaces each host of the command line (also `user@host`, and its address) with its role (`PROD`, `PROD_DB`, `DEV`, `DEV_DB`, or `TEST_INSTANCE` for the URL of `post-start`), each other name in the same domains with `<host>`, and each IP address with `<address>`. After a network error or a server error (HTTP 5xx or 429), the tool tries 3 times in total. Then it shows a warning and continues.
 
 ### Examples
 

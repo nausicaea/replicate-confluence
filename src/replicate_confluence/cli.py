@@ -75,7 +75,7 @@ from .constants import (
 )
 from .jobs import DEFAULT_REMOTE_DIR, check_remote_dir, check_run_id
 from .journal import default_journal_dir
-from .notify import Notifier
+from .notify import Notifier, Redactor
 from .replicate import run_replicate
 from .retry import DEFAULT_RETRY_LIMIT, RetryLimitReached
 
@@ -413,11 +413,24 @@ def make_notifier(args: argparse.Namespace) -> Notifier:
         server = base_url(server)
     except argparse.ArgumentTypeError:
         raise SystemExit(f"error: the value of {args.ntfy_server_env} is not an http or https URL.") from None
-    return Notifier(f"{server}/{topic}", token, dry_run=not args.execute)
+    return Notifier(f"{server}/{topic}", token, dry_run=not args.execute, redact=make_redactor(args))
+
+
+def make_redactor(args: argparse.Namespace) -> Redactor:
+    """Return the redactor that removes the hosts of the command line from the notifications."""
+    if args.command == "replicate":
+        hosts = {args.prod: "PROD", args.prod_db: "PROD_DB", args.dev: "DEV", args.dev_db: "DEV_DB"}
+    else:
+        hosts = {urllib.parse.urlsplit(args.url).hostname or "": "TEST_INSTANCE"}
+    return Redactor({host: role for host, role in hosts.items() if host})
 
 
 def describe_command(args: argparse.Namespace) -> tuple[str, str]:
-    """Return a short title and a description of the command, for notifications."""
+    """Return a short title and a description of the command, for notifications.
+
+    They do not name the hosts or the URL: anybody who knows the ntfy topic
+    can read the notifications.
+    """
     if args.command == "replicate":
         actions = [
             name
@@ -426,16 +439,13 @@ def describe_command(args: argparse.Namespace) -> tuple[str, str]:
         ]
         if args.rsync_dry_run:
             actions.append("rsync dry run")
-        return (
-            f"Confluence replication to {args.dev}",
-            f"{args.prod} -> {args.dev} ({args.prod_db} -> {args.dev_db}); actions: {', '.join(actions)}",
-        )
+        return "Confluence replication", f"Actions: {', '.join(actions)}"
     actions = [
         name
         for name, selected in (("colour", args.colour), ("licenses", args.licenses), ("reindex", args.reindex))
         if selected
     ] or ["all"]
-    return f"Confluence post-start {args.url}", f"{args.url}; actions: {', '.join(actions)}"
+    return "Confluence post-start", f"Actions: {', '.join(actions)}"
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -451,9 +461,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             run_post_start(args)
     except BaseException as exc:
         error = describe_error(exc)
+        run_id = getattr(args, "run_id", None)
         notifier.send(
             f"FAILED: {title}",
-            f"{description}\n{error}\nDuration: {format_duration(time.monotonic() - start)}",
+            f"{description}\n{error}\n"
+            + (f"Run ID: {run_id}\n" if run_id else "")
+            + f"Duration: {format_duration(time.monotonic() - start)}",
             priority="high",
             tags=["x"],
         )

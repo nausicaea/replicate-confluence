@@ -54,10 +54,10 @@ def test_success(ntfy: tuple[str, Received], monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(cli, "run_replicate", lambda args: print("(replicate ran)"))
     cli.main(["replicate", "-A", "-K", "--rsync-dry-run", "--execute", *HOSTS])
     path, headers, body = got[-1]
-    assert path == "/conf-test_1" and headers["Title"] == "Complete: Confluence replication to 10.0.0.3", headers
+    assert path == "/conf-test_1" and headers["Title"] == "Complete: Confluence replication", headers
     assert headers["Authorization"] == "Bearer tk_test"
     assert headers["Tags"] == "white_check_mark" and headers["Priority"] == "default"
-    assert "actions: attachments, keys, rsync dry run" in body and "Duration: 0:00:0" in body, body
+    assert "Actions: attachments, keys, rsync dry run" in body and "Duration: 0:00:0" in body, body
 
 
 def test_failure(ntfy: tuple[str, Received], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -169,3 +169,44 @@ def test_unreachable_server_tries_three_times(
     monkeypatch.setattr(time, "sleep", waits.append)
     Notifier("http://127.0.0.1:9/t").send("x", "y")
     assert waits == [2.0, 4.0] and "WARNING" in capsys.readouterr().err
+
+
+def test_no_host_names_in_notifications(ntfy: tuple[str, Received], monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failure notification names no host, user@host, other host of the domain, address or URL."""
+    _, got = ntfy
+    hosts = ["prod.example.com", "prod-db.example.com", "dev.example.com", "dev-db.example.com"]
+
+    def fail(args: Any) -> None:
+        """Fail with a message that names hosts, as the real errors do."""
+        args.run_id = "20261202-090000-abcd"
+        raise SystemExit(
+            "error: ssh root@prod.example.com 'rsync ... root@dev.example.com:/var/x/' failed; "
+            "seen from prod-db.example.com, dev-db.example.com is the same host (10.1.2.3, fe80::1). "
+            "Other host: backup01.example.com. File: /var/lib/mysql/backup/confluence.Tue.sql.gz"
+        )
+
+    monkeypatch.setattr(cli, "run_replicate", fail)
+    with pytest.raises(SystemExit):
+        cli.main(["replicate", "-A", "-D", "--execute", *hosts])
+    _, headers, body = got[-1]
+    text = headers["Title"] + "\n" + body
+    for secret in ("example.com", "prod", "dev", "10.1.2.3", "fe80::1", "backup01", "root@"):
+        assert secret not in text, (secret, text)
+    assert "PROD" in body and "DEV_DB" in body and "<host>" in body and "<address>" in body
+    assert "confluence.Tue.sql.gz" in body and "Run ID: 20261202-090000-abcd" in body
+
+
+def test_no_url_in_post_start_notifications(ntfy: tuple[str, Received], monkeypatch: pytest.MonkeyPatch) -> None:
+    """post-start notifications do not show the URL of the instance."""
+    _, got = ntfy
+
+    def fail(args: Any) -> None:
+        """Fail with a message that has the URL."""
+        raise SystemExit("error: https://wiki-test.example.com/login.action does not show the marker.")
+
+    monkeypatch.setattr(cli, "run_post_start", fail)
+    with pytest.raises(SystemExit):
+        cli.main(["post-start", "--execute", "https://wiki-test.example.com"])
+    _, headers, body = got[-1]
+    assert "example.com" not in headers["Title"] + body
+    assert headers["Title"] == "FAILED: Confluence post-start" and "TEST_INSTANCE/login.action" in body
