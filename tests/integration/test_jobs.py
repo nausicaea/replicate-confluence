@@ -134,10 +134,8 @@ def test_cleanup(remote_dirs: RemoteDirs) -> None:
     jobs.cleanup()
     host_dir = remote_dirs.host(DEV)
     assert not (host_dir / "run-1").exists() and not (host_dir / "lock").is_symlink()
-    sessions = subprocess.run(
-        ["tmux", "-L", "replicate_confluence", "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True
-    ).stdout
-    assert "run-1" not in sessions
+    running = subprocess.run(["pgrep", "-f", "bash bg.sh"], capture_output=True, text=True).stdout
+    assert running == "", running
 
 
 def test_upload_checksum(remote_dirs: RemoteDirs) -> None:
@@ -170,3 +168,43 @@ def test_dry_run_starts_nothing(remote_dirs: RemoteDirs, fake_ssh: FakeSsh) -> N
     jobs.acquire_lock()
     jobs.run("x", "true\n")
     assert fake_ssh.entries() == [] and not remote_dirs.host(DEV).exists()
+
+
+def test_running_job_without_tmux_socket_is_not_restarted(remote_dirs: RemoteDirs) -> None:
+    """The job holds a flock while it runs: --resume does not start it again, also if tmux is not reachable."""
+    first = job_host(remote_dirs)
+    first.acquire_lock()
+    first.start("held", counter_script(remote_dirs, 1.0))
+    (remote_dirs.host(DEV) / "run-1" / "held.tmux").unlink()  # tmux server not reachable
+    resumed = job_host(remote_dirs)
+    resumed.restart_failed = True
+    assert resumed.status("held").state == "running"
+    assert resumed.start("held", counter_script(remote_dirs, 1.0)) is False
+    resumed.wait("held")
+    assert starts(remote_dirs) == 1
+
+
+def test_restart_failed_job_on_resume(remote_dirs: RemoteDirs) -> None:
+    """With restart_failed (--resume), a failed job starts again, and its old files stay as <step>.failed-*."""
+    jobs = job_host(remote_dirs)
+    jobs.acquire_lock()
+    with pytest.raises(JobFailed):
+        jobs.run("flaky", "exit 3\n")
+    resumed = job_host(remote_dirs)
+    resumed.restart_failed = True
+    resumed.run("flaky", "echo ok\n")
+    run_dir = remote_dirs.host(DEV) / "run-1"
+    assert (run_dir / "flaky.status").read_text().strip() == "0"
+    assert len(list(run_dir.glob("flaky.failed-*.status"))) == 1
+
+
+def test_found_job_log_header(remote_dirs: RemoteDirs, capsys: pytest.CaptureFixture[str]) -> None:
+    """A second process that finds the job says that the log lines are old, and that the job did not start again."""
+    first = job_host(remote_dirs)
+    first.acquire_lock()
+    first.run("once", counter_script(remote_dirs))
+    capsys.readouterr()
+    job_host(remote_dirs).run("once", counter_script(remote_dirs))
+    out = capsys.readouterr().out
+    assert "Found the job once" in out and "the job did not start again" in out
+    assert starts(remote_dirs) == 1

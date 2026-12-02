@@ -16,6 +16,14 @@ if TYPE_CHECKING:
     from .jobs import JobHost
 
 
+# ssh gives the exit code 255 for a connection error and for an authentication
+# error. The script tries again for both: the operator can, for example,
+# unlock the SSH agent while the script waits.
+SSH_255_HINT = (
+    "(ssh exit code 255: no connection, or the authentication failed. If your SSH agent is locked, unlock it.)"
+)
+
+
 def is_ssh_connection_error(exc: BaseException) -> bool:
     """Return True if ssh failed with exit code 255 (connection error)."""
     return isinstance(exc, subprocess.CalledProcessError) and exc.returncode == SSH_CONNECTION_ERROR
@@ -65,7 +73,13 @@ class Remote:
 
         if not retry or self.retry_policy is None:
             return once()
-        return self.retry_policy.call(once, is_transient=is_ssh_connection_error, what=f"ssh {self.target}")
+        return self.retry_policy.call(
+            once,
+            is_transient=is_ssh_connection_error,
+            what=f"ssh {self.target}",
+            error_name="connection or authentication error",
+            hint=SSH_255_HINT,
+        )
 
     def run_bash(self, script: str, *, capture: bool = False, retry: bool = True, quiet: bool = False) -> str:
         """Run a bash script on the host, with errexit and pipefail."""
@@ -142,6 +156,5 @@ class MySQL:
         failed = st.state == "lost" or (st.state == "done" and st.exit_code != 0)
         if failed and self.jobs.restart_failed:
             return False
-        print(f"The job {step} on {self.remote.host} was started before. Wait for its result.")
-        self.jobs.wait(step)
+        self.jobs.wait(step, found=True)
         return True

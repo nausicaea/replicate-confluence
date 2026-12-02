@@ -18,16 +18,17 @@ The test hosts have stable networks. Only the executing host can lose its connec
 
 - **SSH options.** Each ssh call uses `ConnectTimeout=15`, `ServerAliveInterval=15` and `ServerAliveCountMax=4`. A lost connection fails in about one minute.
 - **Retries.** The exit code 255 of ssh means a connection error. Then the tool waits and runs the command again. The wait time starts at 2 s and doubles up to 60 s. If the errors continue for longer than `--retry-limit` (default 1800 s), the tool stops. Sleep mode does not count, because the tool uses a clock that stops in sleep mode.
-- **Jobs.** The long steps and the steps that change the database run as jobs in detached tmux sessions on the test hosts. A job continues when the connection stops. The tool polls the status of the job and shows the new log lines.
-- **Copies.** rsync starts on production and only reads there. After a connection error, the tool runs rsync again. rsync copies only the files that are missing or different, and `--partial` keeps a partly copied file. The old rsync can continue on production for some time. Thus, the receiver on the test host runs under `flock`: a new receiver waits until the old one stops.
+- **Retries also after an authentication error.** ssh gives the exit code 255 also when the authentication fails, for example when your SSH agent is locked. The tool shows a warning with this hint and tries again. Unlock the agent, and the run continues.
+- **Jobs.** The long steps and the steps that change the database run as jobs in detached tmux sessions: rsync on production, the other jobs on the test hosts. A job continues when the connection stops. The tool polls the status of the job and shows the new log lines.
+- **Copies.** rsync runs as a tmux job on production (copy method A) and reads the data only. It continues when the connection of the executing host stops, and it starts only once. `--partial` keeps a partly copied file for a new attempt (for example, after a failure and `--resume`). The receiver on the test host runs under `flock`. An rsync dry run runs directly, without a job.
 - **Safe repeats.** Each step is safe to run two times. The tool uploads SQL to a file first (a repeated upload replaces it, and a SHA-256 checksum makes sure that the file is complete). The procedures step drops and creates the procedures. The trigger dump has `DROP TRIGGER` statements. The settings edit finds no change in a second run. The deletion of the dump uses `rm --force`.
 - **Start only once.** Before the tool starts a job, it looks for the job. If the job runs, the tool waits for it. If the job is complete, the tool uses its result. A claim (a symbolic link to a random token, made with `ln`, which is atomic) makes sure that a job starts only once, also when the tool tries again after a connection error.
 
-If the executing host goes into sleep mode, the jobs on the test hosts continue. When the executing host starts again, the next poll continues.
+If the executing host goes into sleep mode, the jobs on the hosts continue. When the executing host starts again, the next poll continues.
 
 ## Jobs and logs
 
-Each job has these files in the run directory `/var/tmp/replicate_confluence/<run ID>/` (see `--remote-dir`):
+Each job has these files in the run directory `/var/tmp/replicate_confluence/<run ID>/` on its host (see `--remote-dir`):
 
 | File | Content |
 | --- | --- |
@@ -36,12 +37,16 @@ Each job has these files in the run directory `/var/tmp/replicate_confluence/<ru
 | `<step>.log` | The output of the job. |
 | `<step>.status` | The exit code. The file exists when the job is complete. |
 | `<step>.claim` | A symbolic link to the token of the start. |
+| `<step>.lock` | The job holds this lock (flock) while it runs. Thus, the tool sees a running job also if its tmux server is not reachable, and `--resume` never starts it a second time. |
+| `<step>.tmux` | The socket of the tmux server of the job. |
 | `<step>.failed-<time>.*` | The files of a failed attempt (after `--resume`). |
 
 The jobs are:
 
 | Step | Host | What it does |
 | --- | --- | --- |
+| `rsync-attachments`, `rsync-keys` | `PROD` | Copies the directory to `DEV`. |
+| `rsync-dump` | `PROD_DB` | Copies the dump to `DEV_DB`. |
 | `java-wait-<id>` | `DEV` | Waits until no `java` process of `--java-user` runs. Each process of the tool uses a new name, so that `--resume` examines the host again. |
 | `db-import` | `DEV_DB` | Drops and creates the database, then imports the dump. |
 | `procedures` | `DEV_DB` | Creates the 5 procedures again with the test definer. |
@@ -57,16 +62,18 @@ ssh root@test-db.example.com ls -l /var/tmp/replicate_confluence/20261201-213000
 To see a job while it runs:
 
 ```bash
-ssh -t root@test-db.example.com tmux -L replicate_confluence attach -t replicate_confluence-20261201-213000-3f2a-db-import
+ssh -t root@test-db.example.com 'cd /var/tmp/replicate_confluence/20261201-213000-3f2a && tmux -S db-import.tmux attach'
 ```
 
 To leave the session without a stop of the job, push `Ctrl+B`, then `D`.
 
-After a successful run, the tool stops the tmux sessions of the run, deletes the run directory, and removes the lock. After a failure, it keeps them and shows where they are.
+With `--resume`, the tool shows the log of a running job from its start, with the line "Output of the job ... since its start (the job did not start again)". If the console shows "Started the job", the job did not exist before or it failed.
+
+After a successful run, the tool stops the tmux servers of the run, deletes the run directories (also on production), and removes the lock. After a failure, it keeps them and shows where they are.
 
 ## Continue a run with `--resume`
 
-If the tool stops (for example, the executing host restarts, or you push `Ctrl+C`), the jobs on the test hosts continue. To continue the run, use the same command line and add `--resume RUN_ID`:
+If the tool stops (for example, the executing host restarts, or you push `Ctrl+C`), the jobs on the hosts continue. To continue the run, use the same command line and add `--resume RUN_ID`:
 
 ```bash
 replicate-confluence replicate -A -K -D --execute --resume 20261201-213000-3f2a prod.example.com prod-db.example.com test.example.com test-db.example.com
@@ -79,7 +86,7 @@ With `--resume`, the tool does these steps:
 3. It takes the lock again. The lock already has the run ID, so this is permitted.
 4. It stops Confluence again and waits until no `java` process runs. Somebody can start Confluence between two attempts.
 5. It skips the steps that the journal shows as complete.
-6. For the other steps, it looks for the jobs on the test hosts. If a job runs, the tool waits for it. If a job is complete, the tool uses its result. If a job failed, the tool starts it again. The files of the failed attempt get the name `<step>.failed-<time>.*`.
+6. For the other steps, it looks for the jobs on the hosts. If a job runs (its tmux session exists, or it holds its lock), the tool waits for it. If a job is complete, the tool uses its result. If a job failed, the tool starts it again. The files of the failed attempt get the name `<step>.failed-<time>.*`.
 
 The tool uses the dump file of the first attempt (the default name changes at midnight).
 
@@ -99,7 +106,7 @@ After a failure, the lock stays. Then you have two possibilities:
 - Start a new run. First, make sure that no job of the old run runs:
 
   ```bash
-  ssh root@test-db.example.com tmux -L replicate_confluence ls
+  ssh root@test-db.example.com 'ls /var/tmp/replicate_confluence/*/*.tmux'
   ```
 
   Then remove the stale lock on each test host:
@@ -122,7 +129,7 @@ After a failure, the lock stays. Then you have two possibilities:
 
 | Message | Cause | Action |
 | --- | --- | --- |
-| `connection error for more than 1800 s` | The network was not available for longer than `--retry-limit`. | Make sure that the network is available. Then continue with `--resume RUN_ID`. |
+| `connection or authentication error for more than 1800 s` | The network was not available, or the SSH authentication failed (for example, a locked SSH agent), for longer than `--retry-limit`. | Make sure that the network is available and that the SSH agent is unlocked. Then continue with `--resume RUN_ID`. |
 | `has the lock of the run ...` | Another run is active, or it stopped. | Continue that run with `--resume`, or remove the stale lock (see above). |
 | `the job <step> on <host> failed with exit code N. Log: ...` | The job script failed. | Read the log. Correct the cause. Then continue with `--resume RUN_ID`. |
 | `the job <step> on <host> stopped without a result` | The test host restarted while the job ran. | Continue with `--resume RUN_ID`. The tool starts the job again. |

@@ -40,7 +40,7 @@ tests/
   integration/        fake ssh, mock HTTP servers, real local tmux
   mysql/              a local MySQL server is necessary; skipped if not available
   fakebin/ssh         the fake ssh command
-  fakebin/tools/      stub tools (mysql, gunzip, pgrep, systemctl) for the jobs of the fake hosts
+  fakebin/tools/      stub tools (mysql, gunzip, pgrep, systemctl, rsync) for the jobs of the fake hosts
 ```
 
 Each public function has a docstring. The command line does not change, except for new options.
@@ -99,7 +99,7 @@ If no server is available, pytest skips these tests and shows the reason.
 
 `tests/fakebin/ssh` records each call (target, options, command, standard input, exit code) in `FAKE_SSH_LOG`. It gives canned output for the checks and the database queries. The fixture `fake_ssh` in `tests/conftest.py` puts it first on `PATH`.
 
-With the fixture `remote_dirs`, the commands that use the remote directory (lock, run directory, jobs, uploads, clean-up) run locally with bash, in a directory for each fake host. The jobs run in a real tmux server (with a private `TMUX_TMPDIR`). The stub tools in `tests/fakebin/tools` record their calls in `FAKE_TOOLS_LOG`.
+With the fixture `remote_dirs`, the commands that use the remote directory (lock, run directory, jobs, uploads, clean-up) run locally with bash, in a directory for each fake host. The jobs run in real tmux servers (one socket for each job, in the run directory). The stub tools in `tests/fakebin/tools` record their calls in `FAKE_TOOLS_LOG`.
 
 `FAKE_SSH_FAULTS` simulates connection errors. It is a JSON list of rules:
 
@@ -116,7 +116,7 @@ A rule matches a call if `match` is in the command (and `host` is the target hos
 
 | Rule | Tests |
 | --- | --- |
-| 1. Production is read-only | `tests/integration/test_prod_audit.py::test_full_run_production_read_only` |
+| 1. Production data is read-only | `tests/integration/test_prod_audit.py::test_full_run_production_commands`, `test_rsync_dry_run_makes_no_file_on_production` |
 | 2. Checks before the first change | `test_prod_audit.py`: `test_checks_before_first_change`, `test_same_host_stops_before_change`, `test_swapped_arguments`, `test_partly_swapped_arguments`, `test_missing_marker_file`, `test_cross_hosts`, `test_invalid_host_names`, `test_second_run_stops_at_lock` |
 | 3. post-start needs the marker | `tests/integration/test_post_start_guard.py`, `test_api.py::test_marker_check` |
 | 4. Confluence is stopped, not started | `test_prod_audit.py::test_full_run_jobs_and_cleanup`, `test_resume.py::test_resume_after_failed_import` |

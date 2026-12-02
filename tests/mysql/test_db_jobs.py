@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import gzip
-import os
 import pathlib
 import shutil
-import subprocess
 import tempfile
 from collections.abc import Iterator
 
@@ -30,7 +28,6 @@ def tmux_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("TMUX_TMPDIR", tmux_dir)
     monkeypatch.delenv("TMUX", raising=False)
     yield
-    subprocess.run(["tmux", "-L", "replicate_confluence", "kill-server"], capture_output=True, env=dict(os.environ))
     shutil.rmtree(tmux_dir, ignore_errors=True)
 
 

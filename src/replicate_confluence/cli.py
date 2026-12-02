@@ -28,15 +28,17 @@ post-start  Configure the test instance after you start Confluence again:
 
 The default is a dry run. To run the commands, use --execute.
 
-Network loss and sleep mode of this computer: the long steps on the test
-hosts (java wait, import, SQL) run as jobs in tmux sessions. They continue
-when the connection stops. After a connection error, the script waits and
+Network loss and sleep mode of this computer: the long steps run as jobs in
+tmux sessions on the hosts: rsync on production, the java wait, the import
+and the SQL on the test hosts. They continue when the connection stops. After a connection error, the script waits and
 tries again (--retry-limit). The script starts each job only once. A lock on
 the test hosts stops a second run. If this computer restarts, continue the
 run with the same command line and --resume RUN_ID. The script shows the run
 ID at the start.
 
-Protection of production: on the production hosts, the script only reads.
+Protection of production: on the production hosts, the script reads the
+data only. It makes only a temporary run directory for the rsync jobs there
+(job script, log, status, tmux socket), and deletes it after success.
 Each test host must have the file /etc/confluence-replication-target, and no
 production host may have it (this finds swapped arguments). The script also
 stops if a test host is a production host (by name, by address, or, seen
@@ -306,7 +308,8 @@ def _arg_parser() -> argparse.ArgumentParser:
         "--remote-dir",
         type=remote_directory,
         default=DEFAULT_REMOTE_DIR,
-        help="directory on the test hosts for the lock and the run directories (job scripts, logs, status files)",
+        help="directory for the lock (test hosts) and the run directories (job scripts, logs, status files, tmux "
+        "sockets; on the test hosts, and on production for the rsync jobs)",
     )
 
     run.add_argument(
@@ -316,7 +319,7 @@ def _arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="continue the run RUN_ID after a stop (for example, a restart of this computer): use the same command "
         "line as the first attempt; the script does the safety checks again, stops Confluence again, finds the jobs "
-        "on the test hosts, and skips the complete steps",
+        "on the hosts, and skips the complete steps",
     )
     run.add_argument(
         "--journal-dir",

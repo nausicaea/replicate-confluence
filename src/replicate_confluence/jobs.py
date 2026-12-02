@@ -8,12 +8,15 @@ and then polls its status. Each job writes to files in the run directory:
     <remote dir>/<run ID>/<step>.log      the output of the job
     <remote dir>/<run ID>/<step>.status   the exit code (when the job is complete)
     <remote dir>/<run ID>/<step>.claim    made when the job starts (only once)
+    <remote dir>/<run ID>/<step>.lock     held (flock) while the job runs
+    <remote dir>/<run ID>/<step>.tmux     the socket of the tmux server of the job
 
 The lock is the symbolic link <remote dir>/lock. It points to the run ID.
 """
 
 from __future__ import annotations
 
+import base64
 import datetime
 import hashlib
 import pathlib
@@ -28,7 +31,6 @@ from dataclasses import dataclass, field
 from .remote import Remote
 
 DEFAULT_REMOTE_DIR = pathlib.PurePosixPath("/var/tmp/replicate_confluence")
-TMUX_SOCKET = "replicate_confluence"
 SESSION_PREFIX = "replicate_confluence"
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 STEP_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
@@ -117,9 +119,21 @@ class JobHost:
         """Return the tmux session name of the step."""
         return f"{SESSION_PREFIX}-{self.run_id}-{step}"
 
-    def _tmux(self) -> str:
-        """Return the tmux command with the socket of the script."""
-        return f"tmux -L {TMUX_SOCKET}"
+    @staticmethod
+    def _tmux(step: str) -> str:
+        """Return the tmux command with the socket of the job, <step>.tmux in the run directory.
+
+        Each job has its own tmux server. The socket path is relative: the
+        commands run in the run directory. Thus, the clean-up deletes the
+        socket with the run directory, and the length limit of a socket path
+        does not apply to the run directory.
+        """
+        return f"tmux -S {shlex.quote(step + '.tmux')}"
+
+    @staticmethod
+    def _held(step: str) -> str:
+        """Return a shell test that is true while the job runs (the job holds <step>.lock)."""
+        return f"! flock -n {shlex.quote(step + '.lock')} true"
 
     # Lock and run directory ------------------------------------------------
 
@@ -162,14 +176,25 @@ class JobHost:
         )
 
     def cleanup(self) -> None:
-        """Stop the tmux sessions of this run, delete the run directory and remove the lock."""
-        prefix = shlex.quote(f"{SESSION_PREFIX}-{self.run_id}-")
+        """Stop the tmux servers of this run, delete the run directory, and remove the lock.
+
+        Also remove the base directory if it is empty (for example, on production).
+        """
         run, lock = shlex.quote(self.run_id), shlex.quote(str(self.lock_path))
+        run_dir = shlex.quote(str(self.run_dir))
         self.remote.run_bash(
-            f"for s in $({self._tmux()} list-sessions -F '#{{session_name}}' 2>/dev/null "
-            f'| grep -F -- {prefix} || true); do {self._tmux()} kill-session -t "=$s" || true; done; '
-            f"rm -rf -- {shlex.quote(str(self.run_dir))}; "
-            f'if [ "$(readlink {lock} 2>/dev/null)" = {run} ]; then rm -f {lock}; fi'
+            f"if cd {run_dir} 2>/dev/null; then "
+            'for f in ./*.tmux; do if [ -S "$f" ]; then tmux -S "$f" kill-server 2>/dev/null || true; fi; done; '
+            "cd /; fi; "
+            f"rm -rf -- {run_dir}; "
+            f'if [ "$(readlink {lock} 2>/dev/null)" = {run} ]; then rm -f {lock}; fi; '
+            f"rmdir {shlex.quote(str(self.base_dir))} 2>/dev/null || true"
+        )
+
+    def prepare(self) -> None:
+        """Make the run directory, without a lock (for the jobs on production)."""
+        self.remote.run_bash(
+            f"umask 077; mkdir -p {shlex.quote(str(self.base_dir))}; mkdir -p {shlex.quote(str(self.run_dir))}"
         )
 
     # Files -----------------------------------------------------------------
@@ -219,16 +244,23 @@ class JobHost:
         if not STEP_RE.match(step):
             raise ValueError(f"not a safe step name: {step!r}")
         digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
+        encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
         token = secrets.token_hex(8)
         s = shlex.quote(step)
         session = shlex.quote(self.session(step))
-        job = f"bash {step}.sh > {step}.log 2>&1; echo $? > {step}.status.tmp; mv -f {step}.status.tmp {step}.status"
+        tmux = self._tmux(step)
+        # The job holds <step>.lock while it runs. Thus, the script sees a running
+        # job also if its tmux server is not reachable.
+        job = (
+            f"flock -n {step}.lock bash {step}.sh > {step}.log 2>&1; "
+            f"echo $? > {step}.status.tmp; mv -f {step}.status.tmp {step}.status"
+        )
         archive = (
             "n=$(date +%Y%m%d-%H%M%S); "
             f"for x in sh log status; do if [ -e {s}.$x ]; then mv -f {s}.$x {s}.failed-$n.$x; fi; done; "
-            f"rm -f {s}.claim; "
+            f"rm -f {s}.claim {s}.tmux; "
         )
-        exists = "cat > /dev/null; echo exists; exit 0"
+        exists = "echo exists; exit 0"
         output = self.remote.run(
             [
                 "bash",
@@ -238,24 +270,24 @@ class JobHost:
                 "pipefail",
                 "-c",
                 # Ignore SIGHUP and SIGPIPE: after a connection error, the
-                # start script continues to its end.
+                # start script continues to its end. The job script is in the
+                # command (base64), not in the standard input.
                 f"trap '' HUP PIPE; umask 077; cd {shlex.quote(str(self.run_dir))}; "
                 f'if [ "$(readlink {s}.claim 2>/dev/null)" = {token} ]; then {exists}; fi; '
                 f'if [ -e {s}.status ] && [ "$(cat {s}.status)" = 0 ]; then {exists}; fi; '
-                f"if {self._tmux()} has-session -t ={session} 2>/dev/null; then {exists}; fi; "
+                f"if {tmux} has-session -t ={session} 2>/dev/null || {self._held(step)}; then {exists}; fi; "
                 f"if [ -e {s}.status ] || [ -L {s}.claim ]; then "
                 + (archive if self.restart_failed else f"{exists}; ")
                 + "fi; "
-                f'tmp={s}.sh.$$.tmp; cat > "$tmp"; '
+                f'tmp={s}.sh.$$.tmp; echo {encoded} | base64 -d > "$tmp"; '
                 f'if ! echo "{digest}  $tmp" | sha256sum --check --status; then '
                 f'rm -f "$tmp"; echo "error: incomplete job script for {step}" >&2; exit 3; fi; '
                 f"if ln -sn {token} {s}.claim 2>/dev/null; then "
                 f'mv -f "$tmp" {s}.sh; '
-                f"{self._tmux()} new-session -d -s {session} -c {shlex.quote(str(self.run_dir))} "
+                f"{tmux} new-session -d -s {session} -c {shlex.quote(str(self.run_dir))} "
                 f"{shlex.quote(job)} || {{ rm -f {s}.claim; exit 4; }}; echo started; "
                 f'else rm -f "$tmp"; echo exists; fi',
             ],
-            input=script,
             capture=True,
         )
         started = output.strip() == "started"
@@ -277,7 +309,8 @@ class JobHost:
             f"cd {shlex.quote(str(self.run_dir))} 2>/dev/null || {{ echo 'state=absent rc= size=0'; exit 0; }}; "
             "rc=; "
             f"if [ -e {s}.status ]; then state=done; rc=$(cat {s}.status); "
-            f"elif {self._tmux()} has-session -t ={session} 2>/dev/null; then state=running; "
+            f"elif {self._tmux(step)} has-session -t ={session} 2>/dev/null || {self._held(step)}; "
+            "then state=running; "
             f"elif [ -e {s}.status ]; then state=done; rc=$(cat {s}.status); "
             f"elif [ -L {s}.claim ]; then state=lost; "
             "else state=absent; fi; "
@@ -300,13 +333,17 @@ class JobHost:
         """Return the status of the job, without the log."""
         return self.status(step, offset=1 << 62)
 
-    def wait(self, step: str) -> None:
+    def wait(self, step: str, *, found: bool = False) -> None:
         """Poll the job until it is complete. Show its new log lines.
 
-        Stop if the job failed or if it stopped without a result.
+        With found (the job was started before, for example by a first
+        attempt), say that the first log lines are old. Stop if the job
+        failed or if it stopped without a result.
         """
         if self.dry_run:
             return
+        if found:
+            print(f"Output of the job {step} since its start (the job did not start again):", flush=True)
         offset = 0
         lost = 0
         # Poll short jobs quickly: the wait starts at 0.25 s and doubles up to poll_interval.
@@ -339,8 +376,13 @@ class JobHost:
 
     def run(self, step: str, script: str) -> None:
         """Start the job only once, and wait until it is complete."""
-        self.start(step, script)
-        self.wait(step)
+        started = self.start(step, script)
+        self.wait(step, found=not started)
+
+    def attach_command(self, step: str) -> str:
+        """Return the command that shows the tmux session of a running job."""
+        inner = f"cd {shlex.quote(str(self.run_dir))} && {self._tmux(step)} attach -t ={self.session(step)}"
+        return f"ssh -t {self.remote.target} {shlex.quote(inner)}"
 
     def describe_logs(self) -> str:
         """Return where the logs of this run are, for the operator."""

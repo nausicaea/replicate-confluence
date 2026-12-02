@@ -41,8 +41,10 @@ from .runner import Runner, dry_runner, subprocess_runner
 from .settings import update_global_settings
 
 # Tools that the jobs, the lock and the uploads need on the test hosts. flock
-# serialises the rsync receivers.
-TEST_HOST_TOOLS = ("tmux", "flock", "sha256sum")
+# serialises the rsync receivers and shows that a job runs.
+TEST_HOST_TOOLS = ("tmux", "flock", "sha256sum", "base64")
+# Tools that the rsync jobs need on production.
+PROD_HOST_TOOLS = ("rsync", "tmux", "flock", "sha256sum", "base64")
 
 
 def wait_for_no_java(dev_app: Remote, timeout: int, java_user: str | None, jobs: JobHost | None = None) -> None:
@@ -73,17 +75,21 @@ def sync_directory(
     *,
     rsync_dry_run: bool = False,
     receiver_lock: pathlib.PurePosixPath | None = None,
+    jobs: JobHost | None = None,
 ) -> None:
     """Copy a directory from production to the same path on the test host.
 
-    rsync runs on production. It only reads there: the source is local, and
-    --delete deletes only on the receiver (the test host).
+    rsync runs on production. It reads the source only, and --delete
+    deletes only on the receiver (the test host).
 
-    After a connection error, the script runs rsync again. rsync then copies
-    only the files that are missing or different, and --partial keeps a
-    partly copied file for the next attempt. The old rsync can continue on
-    production for some time. Thus, with receiver_lock, the receiver on the
-    test host runs under flock: a new receiver waits until the old one stops.
+    With jobs (the job runner of the production host), rsync runs as the tmux
+    job "rsync-<name>" on production. It continues when the connection of
+    the executing host stops, and it starts only once. The job files are in
+    a temporary run directory on production. Without jobs (for example, an
+    rsync dry run), rsync runs through SSH, and the script runs it again
+    after a connection error. --partial keeps a partly copied file for a new
+    attempt. With receiver_lock, the receiver on the test host runs under
+    flock: a new receiver waits until an old one stops.
 
     With rsync_dry_run, rsync compares the directories and shows the
     statistics (for example "Total transferred file size"), but it does not
@@ -94,15 +100,18 @@ def sync_directory(
         options.append("--dry-run")
     if receiver_lock is not None:
         options.append("--rsync-path=" + shlex.join(["flock", str(receiver_lock), "rsync"]))
-    prod.run(
-        [
-            "rsync",
-            *options,
-            "--rsh=" + shlex.join(["ssh", *PROD_SSH_OPTIONS]),
-            f"{path}/",
-            f"{prod.user}@{dev_host}:{path}/",
-        ]
-    )
+    command = [
+        "rsync",
+        *options,
+        "--rsh=" + shlex.join(["ssh", *PROD_SSH_OPTIONS]),
+        f"{path}/",
+        f"{prod.user}@{dev_host}:{path}/",
+    ]
+    if jobs is None or rsync_dry_run:
+        prod.run(command)
+    else:
+        jobs.prepare()
+        jobs.run(f"rsync-{path.name}", job_script(shlex.join(command)))
 
 
 def run_settings(args: argparse.Namespace, banner: str | None) -> dict[str, Any]:
@@ -136,6 +145,8 @@ class _Run:
     dev_mysql: MySQL
     dev_jobs: JobHost | None
     journal: Journal | None
+    prod_app_jobs: JobHost | None = None
+    prod_db_jobs: JobHost | None = None
 
     @property
     def dry_run(self) -> bool:
@@ -210,6 +221,18 @@ def run_replicate(args: argparse.Namespace) -> None:
             db_jobs = JobHost(dev_db, args.remote_dir, run_id, dry_run=dry_run, restart_failed=resuming)
             test_jobs.append(db_jobs)
     dev_mysql = MySQL(dev_db, args.db_admin_user, args.database_name, jobs=db_jobs)
+    # rsync runs as a tmux job on production (copy method A), but only for a
+    # real copy: an rsync dry run makes no file on production.
+    prod_jobs: list[JobHost] = []
+    prod_app_jobs = prod_db_jobs = None
+    if changes_test:
+        resuming = args.resume is not None
+        if (args.attachments or args.keys) and not args.rsync_dry_run:
+            prod_app_jobs = JobHost(prod_app, args.remote_dir, run_id, dry_run=dry_run, restart_failed=resuming)
+            prod_jobs.append(prod_app_jobs)
+        if args.database:
+            prod_db_jobs = JobHost(prod_db, args.remote_dir, run_id, dry_run=dry_run, restart_failed=resuming)
+            prod_jobs.append(prod_db_jobs)
 
     if dry_run:
         print("# Dry run: the script shows the commands. Use --execute to run them.")
@@ -248,9 +271,11 @@ def run_replicate(args: argparse.Namespace) -> None:
         check_target_is_other_host(prod_db, args.dev_db, dry_run)
 
     if test_jobs:
-        step("Make sure that the test hosts have the necessary tools")
+        step("Make sure that the hosts have the necessary tools")
         for jobs in test_jobs:
             check_tools(jobs.remote, TEST_HOST_TOOLS, dry_run)
+        for jobs in prod_jobs:
+            check_tools(jobs.remote, PROD_HOST_TOOLS, dry_run)
 
         # All safety checks are complete. The lock is the first change.
         step(f"Take the lock on the test hosts ({args.remote_dir}/lock)")
@@ -258,17 +283,17 @@ def run_replicate(args: argparse.Namespace) -> None:
         if journal is None and not dry_run:
             journal = Journal.create(args.journal_dir, run_id, settings, str(args.dump_file) if args.database else None)
 
-    run = _Run(args, prod_app, prod_db, dev_app, dev_mysql, dev_jobs, journal)
+    run = _Run(args, prod_app, prod_db, dev_app, dev_mysql, dev_jobs, journal, prod_app_jobs, prod_db_jobs)
     try:
         _replicate_steps(run, dev_definer_host, banner)
     except BaseException:
         if test_jobs and not dry_run:
-            _show_failure_help(test_jobs, journal)
+            _show_failure_help(test_jobs, prod_jobs, journal)
         raise
 
     if test_jobs:
-        step("Clean up the test hosts (tmux sessions, run directory, lock)")
-        for jobs in test_jobs:
+        step("Clean up the hosts (tmux servers, run directories, lock)")
+        for jobs in prod_jobs + test_jobs:
             jobs.cleanup()
     if journal is not None:
         journal.remove()
@@ -314,6 +339,7 @@ def _replicate_steps(run: _Run, dev_definer_host: str, banner: str | None) -> No
                     CONFLUENCE_HOME / name,
                     rsync_dry_run=args.rsync_dry_run,
                     receiver_lock=lock,
+                    jobs=run.prod_app_jobs,
                 ),
             )
 
@@ -327,7 +353,7 @@ def _replicate_steps(run: _Run, dev_definer_host: str, banner: str | None) -> No
         run.do(
             "dump-copy",
             f"Copy the dump {src_dump}",
-            partial(copy_db_dump, run.prod_db, args.dev_db, src_dump, receiver_lock=dump_lock),
+            partial(copy_db_dump, run.prod_db, args.dev_db, src_dump, receiver_lock=dump_lock, jobs=run.prod_db_jobs),
         )
         run.do(
             "db-import",
@@ -374,16 +400,19 @@ def _take_locks(test_jobs: list[JobHost]) -> None:
         raise
 
 
-def _show_failure_help(test_jobs: list[JobHost], journal: Journal | None) -> None:
+def _show_failure_help(test_jobs: list[JobHost], prod_jobs: list[JobHost], journal: Journal | None) -> None:
     """Show how to continue the run, where the logs are, and how to remove the lock."""
     first = test_jobs[0]
-    lines = ["", f"The run {first.run_id} stopped. Jobs that run on the test hosts continue."]
+    lines = ["", f"The run {first.run_id} stopped. Jobs that run on the hosts continue."]
     if journal is not None:
         lines += [
             f"To continue the run, use the same command line with --resume {first.run_id}.",
             f"Journal: {journal.path}",
         ]
-    lines += ["The logs stay on the test hosts:", *(f"  {jobs.describe_logs()}" for jobs in test_jobs)]
+    lines += [
+        "The logs stay on the hosts (production only has the run directory of the rsync jobs):",
+        *(f"  {jobs.describe_logs()}" for jobs in prod_jobs + test_jobs),
+    ]
     lines += [
         "The lock stays on the test hosts. A new run (without --resume) stops at the lock. To remove it:",
         *(f"  ssh {jobs.remote.target} rm {jobs.lock_path}" for jobs in test_jobs),

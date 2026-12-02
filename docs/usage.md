@@ -48,7 +48,7 @@ The `-D` action does these steps:
 | --- | --- | --- |
 | `-x`, `--execute` | off | Run the commands. Without this option, the tool only shows them. |
 | `-y`, `--yes` | off | Do not ask for confirmation. |
-| `--retry-limit SECONDS` | 1800 | After a connection error, the tool waits and tries again. The wait time starts at 2 s and doubles up to 60 s. The tool stops when the connection errors continue for longer than this time. Sleep mode of the executing host does not count. |
+| `--retry-limit SECONDS` | 1800 | After a connection or authentication error (ssh exit code 255), the tool waits and tries again. The wait time starts at 2 s and doubles up to 60 s. The tool stops when the connection errors continue for longer than this time. Sleep mode of the executing host does not count. |
 | `--ssh-user SSH_USER` | `root` | The SSH user on all hosts. |
 | `--rsync-dry-run` | off | Run rsync with `--dry-run`: show how much data `-A` and `-K` would copy, but copy nothing. Without `-D`, the tool does not stop Confluence and does not make a lock. |
 | `--forward-agent` | off | Forward the SSH agent to production, so that production can connect to the test hosts. |
@@ -56,7 +56,7 @@ The `-D` action does these steps:
 | `--stop-service`, `--no-stop-service` | on | Stop the systemd unit before the replication. The tool does not start it again. |
 | `--stop-timeout SECONDS` | 180 | The time to wait until no `java` process runs on the test host. |
 | `--java-user USER` | `confluence` | Examine only the `java` processes of this OS user. An empty value examines all `java` processes. |
-| `--remote-dir REMOTE_DIR` | `/var/tmp/replicate_confluence` | The directory on the test hosts for the lock and the run directories (job scripts, logs, status files). |
+| `--remote-dir REMOTE_DIR` | `/var/tmp/replicate_confluence` | The directory for the lock (on the test hosts) and the run directories (job scripts, logs, status files, tmux sockets). The rsync jobs use it on production too. |
 | `--resume RUN_ID` | none | Continue the run `RUN_ID` after a stop, for example after a restart of the executing host. Use the same command line as the first attempt. See [Operations](operations.md#continue-a-run-with---resume). |
 | `--journal-dir DIR` | `$XDG_STATE_HOME/replicate_confluence` (else `~/.local/state/replicate_confluence`) | The directory on the executing host for the journals of the runs (for `--resume`). |
 

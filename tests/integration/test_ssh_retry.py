@@ -44,7 +44,9 @@ def test_retry_limit(fake_ssh: FakeSsh, monkeypatch: pytest.MonkeyPatch, instant
     import time
 
     monkeypatch.setattr(time, "monotonic", lambda: float(next(clock)))
-    with pytest.raises(SystemExit, match="connection error for more than 600 s"):
+    with pytest.raises(
+        SystemExit, match=r"connection or authentication error for more than 600 s.*SSH agent is locked"
+    ):
         cli.main([*OPTIONS, "--retry-limit", "600", *HOSTS])
     assert not any("systemctl" in e["command"] for e in fake_ssh.entries())
 

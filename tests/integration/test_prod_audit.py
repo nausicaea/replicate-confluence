@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import pathlib
+import re
 import shlex
 from typing import Any
 
@@ -65,57 +67,101 @@ def is_check(entry: dict[str, Any]) -> bool:
     )
 
 
-def assert_production_read_only(entries: list[dict[str, Any]]) -> int:
-    """Stop if a command on a production host is not one of the allowed read-only forms."""
+def assert_allowed_rsync(host: str, words: list[str]) -> None:
+    """Stop if the rsync command is not an allowed copy from production to the test host."""
     prod_opts = shlex.join(["ssh", *PROD_SSH_OPTIONS])
-    count = 0
-    for e in entries:
-        host = host_of(e)
-        if host not in (PROD, PROD_DB):
-            continue
-        count += 1
-        assert e["stdin"] == "", ("no input to production", e)
-        words = remote_words(e)
-        if words[0] == "rsync":
-            src, dst = words[-2], words[-1]
-            options = words[1:-2]
-            assert f"--rsh={prod_opts}" in options, words
-            # Only these options: nothing that deletes or changes files on the sender (production).
-            for option in options:
-                if option.startswith("--rsync-path="):
-                    # The receiver (on the test host) runs under flock, with a lock in the run directory.
-                    lock = shlex.split(option.removeprefix("--rsync-path="))
-                    assert lock[0] == "flock" and lock[2] == "rsync" and lock[1].endswith(".lock"), option
-                else:
-                    assert option in RSYNC_OPTIONS or option.startswith("--rsh="), option
-            if host == PROD:
-                assert src in (f"{CONFLUENCE_HOME}/attachments/", f"{CONFLUENCE_HOME}/keys/"), src
-                assert dst == f"root@{DEV}:{src}", dst  # the destination is the test host
-            else:
-                assert host == PROD_DB
-                assert src.startswith(str(BACKUP_DIR)) and dst == f"root@{DEV_DB}:{REPLICA_DUMP}", words
-        elif words[:5] == ["bash", "-o", "errexit", "-o", "pipefail"]:
-            script = words[-1]
-            ok_identity = script.startswith(IDENTITY_COMMAND) and (
-                f"root@{DEV}" in script or f"root@{DEV_DB}" in script
-            )
-            ok_test = script.startswith("test -s ") and " && ls -l " in script
-            ok_role = script == f"if [ -e {TARGET_MARKER_FILE} ]; then echo present; else echo absent; fi"
-            assert ok_identity or ok_test or ok_role, script
+    assert words[0] == "rsync", words
+    src, dst = words[-2], words[-1]
+    options = words[1:-2]
+    assert f"--rsh={prod_opts}" in options, words
+    # Only these options: nothing that deletes or changes files on the sender (production).
+    for option in options:
+        if option.startswith("--rsync-path="):
+            # The receiver (on the test host) runs under flock, with a lock in the run directory.
+            lock = shlex.split(option.removeprefix("--rsync-path="))
+            assert lock[0] == "flock" and lock[2] == "rsync" and lock[1].endswith(".lock"), option
         else:
-            raise AssertionError(f"unexpected command on production: {e}")
-    return count
+            assert option in RSYNC_OPTIONS or option.startswith("--rsh="), option
+    if host == PROD:
+        assert src in (f"{CONFLUENCE_HOME}/attachments/", f"{CONFLUENCE_HOME}/keys/"), src
+        assert dst == f"root@{DEV}:{src}", dst  # the destination is the test host
+    else:
+        assert host == PROD_DB
+        assert src.startswith(str(BACKUP_DIR)) and dst == f"root@{DEV_DB}:{REPLICA_DUMP}", words
 
 
-def test_full_run_production_read_only(fake_ssh: FakeSsh, full: list[str]) -> None:
-    """A full run sends only read-only commands to production."""
+def classify_production_command(entry: dict[str, Any], remote_dir: str) -> str:
+    """Return the kind of an allowed command on production. Stop for all other commands.
+
+    Copy method A: rsync runs as a tmux job in a temporary run directory on
+    production. The only changes on production are in <remote dir>/<run ID>
+    (job script, log, status, claim, flock lock, tmux socket) and the
+    base directory <remote dir>.
+    """
+    host = host_of(entry)
+    assert entry["stdin"] == "", ("no input to production", entry)
+    words = remote_words(entry)
+    if words[0] == "rsync":  # only an rsync dry run runs directly
+        assert "--dry-run" in words, words
+        assert_allowed_rsync(host, words)
+        return "rsync-dry-run"
+    assert words[:5] == ["bash", "-o", "errexit", "-o", "pipefail"] and words[5] == "-c", words
+    script = words[-1]
+    run_dir = re.escape(remote_dir) + r"/[0-9]{8}-[0-9]{6}-[0-9a-f]{4}"
+    if script == f"if [ -e {TARGET_MARKER_FILE} ]; then echo present; else echo absent; fi":
+        return "role-check"
+    if script.startswith(IDENTITY_COMMAND):
+        assert f"root@{DEV}" in script or f"root@{DEV_DB}" in script, script
+        return "identity-check"
+    if script.startswith("missing=; for t in "):
+        return "tools-check"
+    if script.startswith("test -s ") and " && ls -l " in script:
+        return "dump-check"
+    if re.fullmatch(rf"umask 077; mkdir -p {re.escape(remote_dir)}; mkdir -p {run_dir}", script):
+        return "run-dir"
+    if "new-session" in script:
+        assert re.match(rf"trap '' HUP PIPE; umask 077; cd {run_dir}; ", script), script
+        encoded = re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", script)
+        assert encoded, script
+        job = base64.b64decode(encoded.group(1)).decode().splitlines()
+        assert job[0] == "set -o errexit -o pipefail" and len(job) == 2, job
+        assert_allowed_rsync(host, shlex.split(job[1]))
+        return "rsync-job"
+    if "has-session" in script:
+        assert re.match(rf"cd {run_dir} 2>/dev/null \|\| ", script), script
+        assert " rm " not in script and " mv " not in script, script
+        return "job-status"
+    if re.match(rf"if cd {run_dir} 2>/dev/null; then ", script):
+        assert re.search(rf"; rm -rf -- {run_dir}; ", script), script
+        return "cleanup"
+    raise AssertionError(f"unexpected command on production: {entry}")
+
+
+def test_full_run_production_commands(fake_ssh: FakeSsh, remote_dirs: RemoteDirs, full: list[str]) -> None:
+    """A full run sends only the allowed commands to production (rule 1, copy method A)."""
     entries, error = run(fake_ssh, full)
     assert error is None, error
-    assert assert_production_read_only(entries) > 0
+    kinds = [classify_production_command(e, str(remote_dirs.base)) for e in entries if host_of(e) in (PROD, PROD_DB)]
+    assert kinds.count("rsync-job") == 3 and kinds.count("cleanup") == 2 and "rsync-dry-run" not in kinds
     assert {host_of(e) for e in entries} == {PROD, PROD_DB, DEV, DEV_DB}
     assert all(e["options"] == LOCAL_SSH_OPTIONS for e in entries)
-    copies = [e for e in entries if remote_words(e)[0] == "rsync"]
-    assert {host_of(e) for e in copies} == {PROD, PROD_DB} and len(copies) == 3
+    copies = [t for t in remote_dirs.tools() if t["tool"] == "rsync"]
+    assert sorted(t["host"] for t in copies) == [PROD, PROD, PROD_DB]
+    # After success, nothing of the run stays on production.
+    for host in (PROD, PROD_DB):
+        assert remote_dirs.is_clean(host)
+
+
+def test_rsync_dry_run_makes_no_file_on_production(fake_ssh: FakeSsh, remote_dirs: RemoteDirs) -> None:
+    """An rsync dry run (without -D) runs rsync directly: no run directory and no job on production."""
+    entries, error = run(
+        fake_ssh,
+        ["replicate", "-A", "-K", "--rsync-dry-run", "--execute", "--remote-dir", str(remote_dirs.base), *HOSTS],
+    )
+    assert error is None, error
+    kinds = [classify_production_command(e, str(remote_dirs.base)) for e in entries if host_of(e) in (PROD, PROD_DB)]
+    assert kinds.count("rsync-dry-run") == 2 and not {"run-dir", "rsync-job", "cleanup"} & set(kinds), kinds
+    assert not remote_dirs.host(PROD).exists()
 
 
 def test_checks_before_first_change(fake_ssh: FakeSsh, full: list[str]) -> None:
@@ -125,7 +171,7 @@ def test_checks_before_first_change(fake_ssh: FakeSsh, full: list[str]) -> None:
     first_change = next(i for i, e in enumerate(entries) if not is_check(e))
     assert "ln -sn" in entries[first_change]["command"], entries[first_change]
     checks = [i for i, e in enumerate(entries) if is_check(e)]
-    assert len(checks) == 10 and max(checks) < first_change, checks
+    assert len(checks) == 12 and max(checks) < first_change, checks
 
 
 def test_same_host_stops_before_change(fake_ssh: FakeSsh, monkeypatch: pytest.MonkeyPatch, full: list[str]) -> None:
@@ -185,7 +231,7 @@ def test_full_run_jobs_and_cleanup(fake_ssh: FakeSsh, remote_dirs: RemoteDirs, f
     entries, error = run(fake_ssh, full)
     assert error is None, error
     starts = [e for e in entries if "new-session" in e["command"]]
-    assert {host_of(e) for e in starts} == {DEV, DEV_DB}
+    assert {host_of(e) for e in starts} == {PROD, PROD_DB, DEV, DEV_DB}
     tools = remote_dirs.tools()
     sql = [t["stdin"] for t in tools if t["tool"] == "mysql" and t["host"] == DEV_DB]
     assert any("DROP DATABASE IF EXISTS `confluence`" in s for s in sql)
@@ -194,8 +240,7 @@ def test_full_run_jobs_and_cleanup(fake_ssh: FakeSsh, remote_dirs: RemoteDirs, f
     assert any("UPDATE `PLUGIN_SETTING`" in s for s in sql)
     assert [t["tool"] for t in tools if t["host"] == DEV] == ["pgrep"]
     for host in (DEV, DEV_DB):
-        host_dir = remote_dirs.host(host)
-        assert not (host_dir / "lock").is_symlink() and list(host_dir.iterdir()) == []
+        assert remote_dirs.is_clean(host)
 
 
 def test_second_run_stops_at_lock(fake_ssh: FakeSsh, remote_dirs: RemoteDirs, full: list[str]) -> None:

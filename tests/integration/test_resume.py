@@ -59,13 +59,13 @@ def test_resume_after_failed_import(
 
     fake_ssh.reset()
     cli.main([*argv[:-4], "--resume", run_id, *argv[-4:]])
-    assert calls(fake_ssh, "rsync ") == []  # complete copies are not repeated
+    assert not [e for e in calls(fake_ssh, "new-session") if "-rsync-" in e["command"]]  # complete copies: skipped
     assert len(calls(fake_ssh, "systemctl stop")) == 1  # stop always runs again
     gunzips = [t for t in remote_dirs.tools() if t["tool"] == "gunzip"]
     assert len(gunzips) == 2  # the failed import and the new import
     assert not list(private_state_dir.glob("*.json"))  # the journal is deleted after success
-    for host in (DEV, DEV_DB):
-        assert list(remote_dirs.host(host).iterdir()) == []
+    for host in (PROD, PROD_DB, DEV, DEV_DB):
+        assert remote_dirs.is_clean(host)
 
 
 def test_resume_finds_running_import(
@@ -80,11 +80,11 @@ def test_resume_finds_running_import(
     monkeypatch.setenv("FAKE_TOOL_SLEEP", "gunzip:1.5")
     original_wait = JobHost.wait
 
-    def stop_during_import(self: JobHost, step: str) -> None:
+    def stop_during_import(self: JobHost, step: str, *, found: bool = False) -> None:
         """Stop the local process (for example, a restart of the laptop) while the import runs."""
         if step == "db-import":
             raise KeyboardInterrupt
-        original_wait(self, step)
+        original_wait(self, step, found=found)
 
     monkeypatch.setattr(JobHost, "wait", stop_during_import)
     with pytest.raises(SystemExit, match="Stopped by the operator"):

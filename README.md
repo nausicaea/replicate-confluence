@@ -49,7 +49,7 @@ If the executing host loses the network or goes into sleep mode, the tool waits 
 
 ## Safety summary
 
-- On the production hosts, the tool only reads. No SQL and no standard input go to production.
+- On the production hosts, the tool reads the data only. No SQL and no standard input go to production. The rsync jobs use a temporary run directory on production (job script, log, status, tmux socket). The tool deletes it after a successful run.
 - Each test host must have the file `/etc/confluence-replication-target`. No production host may have it. This finds swapped arguments.
 - The tool does all safety checks before the first change.
 - `post-start` changes only an instance that shows the test instance marker on its login page.

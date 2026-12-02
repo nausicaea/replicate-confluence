@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stub tool on a fake test host: record the call, read the input, succeed.
 
-The name of the link (mysql, gunzip, pgrep, systemctl) is the tool name.
+The name of the link (mysql, gunzip, pgrep, systemctl, rsync) is the tool name.
 FAKE_TOOLS_LOG gets one JSON line per call. FAKE_TOOL_FAIL="name:code" makes
 a tool fail. FAKE_TOOL_SLEEP="name:seconds" makes a tool slow. pgrep exits
 with 1 (no process found).
