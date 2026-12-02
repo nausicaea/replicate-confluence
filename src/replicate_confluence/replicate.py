@@ -212,6 +212,7 @@ def run_replicate(args: argparse.Namespace) -> None:
                 "Nothing was changed."
             )
     run_id = args.resume or new_run_id()
+    args.run_id = run_id  # for the notification after a failure (--resume RUN_ID)
     if args.database and args.dump_file is None:
         # Keep the dump file of the start of the run (the weekday changes at midnight).
         args.dump_file = dump_path_for(datetime.date.today())
