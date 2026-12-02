@@ -13,10 +13,11 @@ Environment:
   FAKE_SSH_FAULTS      JSON list of rules. A rule matches a call if "match" is in
                        the command (and "host" is the target host, if set):
                          {"match": "...", "host": "...", "times": N,
-                          "when": "before" | "after", "delay": seconds}
+                          "when": "before" | "after" | "auth", "delay": seconds}
                        The first N matching calls fail with exit code 255.
                        "before": the command does not run. "after": the command
-                       runs, but its output is lost. "delay" waits first.
+                       runs, but its output is lost. "auth": the authentication
+                       fails ("Permission denied"). "delay" waits first.
 """
 
 import json
@@ -113,6 +114,10 @@ local = (
     and not command.startswith("rsync ")
 )
 when = fault()
+if when == "auth":
+    log(255, "auth")
+    print(f"{target}: Permission denied (publickey).", file=sys.stderr)
+    sys.exit(255)
 if when == "before":
     log(255, "before")
     print(f"ssh: connect to host {host} port 22: Connection timed out (fake)", file=sys.stderr)

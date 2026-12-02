@@ -6,7 +6,7 @@
 - Each job has its own tmux server, with the socket `<step>.tmux` in the run directory. The job holds `<step>.lock` (flock) while it runs, so that `--resume` never starts a running job again.
 - The job script goes in the command line (base64), not in the standard input.
 - With `--resume`, the log of a job that was found has a header: the job did not start again.
-- The warning for ssh exit code 255 names authentication errors (for example, a locked SSH agent) too.
+- No blind retries after an SSH authentication failure ("Permission denied", exit code 255), so that a server does not block the executing host (for example, fail2ban). If the SSH agent had keys at the start and has none now (locked), the script waits without connections until the agent has keys again. Else it stops at once with the `--resume` hint. The runner keeps the standard error of ssh for this.
 
 - The script is now the Python package `replicate_confluence`, with the command `replicate-confluence` and `python -m replicate_confluence`. The command line is the same as before, except for the new options below.
 - Network loss and sleep mode of the executing host: the long steps and the steps that change the database run as tmux jobs on the test hosts. Each job starts only once. After a connection error (ssh exit code 255), the script waits and tries again.

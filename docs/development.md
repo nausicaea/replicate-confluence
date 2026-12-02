@@ -27,6 +27,7 @@ src/replicate_confluence/
   runner.py           runners: subprocess runner and dry runner
   remote.py           Remote (SSH options, exit code guard, retries), MySQL client
   retry.py            retry policy (wait time that doubles, total limit)
+  ssh_agent.py        authentication failures and the SSH agent (no blind retries)
   jobs.py             tmux jobs, run directory, lock, uploads with checksum
   journal.py          the local journal for --resume
   checks.py           host, marker file, identity, definer account and tools checks
@@ -108,7 +109,7 @@ With the fixture `remote_dirs`, the commands that use the remote directory (lock
  {"match": "new-session", "times": 1, "when": "after"}]
 ```
 
-A rule matches a call if `match` is in the command (and `host` is the target host, if set). The first `times` matching calls give the exit code 255. With `"when": "before"`, the command does not run. With `"when": "after"`, the command runs, but its output is lost. `delay` waits before the call.
+A rule matches a call if `match` is in the command (and `host` is the target host, if set). The first `times` matching calls give the exit code 255. With `"when": "before"`, the command does not run. With `"when": "after"`, the command runs, but its output is lost. With `"when": "auth"`, the authentication fails ("Permission denied"). `delay` waits before the call.
 
 `FAKE_TOOL_FAIL="gunzip:1"` makes a stub tool fail. `FAKE_TOOL_SLEEP="gunzip:1.5"` makes it slow.
 

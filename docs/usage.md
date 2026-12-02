@@ -48,7 +48,7 @@ The `-D` action does these steps:
 | --- | --- | --- |
 | `-x`, `--execute` | off | Run the commands. Without this option, the tool only shows them. |
 | `-y`, `--yes` | off | Do not ask for confirmation. |
-| `--retry-limit SECONDS` | 1800 | After a connection or authentication error (ssh exit code 255), the tool waits and tries again. The wait time starts at 2 s and doubles up to 60 s. The tool stops when the connection errors continue for longer than this time. Sleep mode of the executing host does not count. |
+| `--retry-limit SECONDS` | 1800 | After a connection error (ssh exit code 255 without "Permission denied"), the tool waits and tries again. After an authentication failure, it does not try again (see [Operations](operations.md#network-loss-and-sleep-mode)). The wait time starts at 2 s and doubles up to 60 s. The tool stops when the connection errors continue for longer than this time. Sleep mode of the executing host does not count. |
 | `--ssh-user SSH_USER` | `root` | The SSH user on all hosts. |
 | `--rsync-dry-run` | off | Run rsync with `--dry-run`: show how much data `-A` and `-K` would copy, but copy nothing. Without `-D`, the tool does not stop Confluence and does not make a lock. |
 | `--forward-agent` | off | Forward the SSH agent to production, so that production can connect to the test hosts. |

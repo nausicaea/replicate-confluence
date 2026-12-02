@@ -11,22 +11,19 @@ from typing import TYPE_CHECKING
 from .constants import LOCAL_SSH_OPTIONS, REMOTE_EXIT_GUARD, SSH_CONNECTION_ERROR
 from .retry import RetryPolicy
 from .runner import Runner
+from .ssh_agent import SshAgent, auth_failed_error, is_auth_failure
 
 if TYPE_CHECKING:
     from .jobs import JobHost
 
 
-# ssh gives the exit code 255 for a connection error and for an authentication
-# error. The script tries again for both: the operator can, for example,
-# unlock the SSH agent while the script waits.
-SSH_255_HINT = (
-    "(ssh exit code 255: no connection, or the authentication failed. If your SSH agent is locked, unlock it.)"
-)
-
-
 def is_ssh_connection_error(exc: BaseException) -> bool:
-    """Return True if ssh failed with exit code 255 (connection error)."""
-    return isinstance(exc, subprocess.CalledProcessError) and exc.returncode == SSH_CONNECTION_ERROR
+    """Return True if ssh failed with exit code 255 for a connection error (not an authentication failure)."""
+    return (
+        isinstance(exc, subprocess.CalledProcessError)
+        and exc.returncode == SSH_CONNECTION_ERROR
+        and not is_auth_failure(exc)
+    )
 
 
 @dataclass(frozen=True)
@@ -38,6 +35,7 @@ class Remote:
     runner: Runner
     forward_agent: bool = False
     retry_policy: RetryPolicy | None = None
+    agent: SshAgent | None = None
 
     @property
     def target(self) -> str:
@@ -61,6 +59,11 @@ class Remote:
         If retry is set and the host has a retry policy, a connection error
         (ssh exit code 255) makes the script wait and run the command again.
         Use retry only for commands that are safe to run two times.
+
+        An authentication failure is not a connection error: the script does
+        not try again blindly (a server can block this computer for too many
+        failures). With an agent, the script waits without a connection while
+        the agent is locked. Else it stops (SshAuthFailed).
         """
         ssh = ["ssh", *LOCAL_SSH_OPTIONS]
         if self.forward_agent:
@@ -68,18 +71,22 @@ class Remote:
         ssh += [self.target, shlex.join(command) + REMOTE_EXIT_GUARD]
 
         def once() -> str:
-            """Run the ssh command one time."""
-            return self.runner(ssh, input=input, capture=capture, quiet=quiet)
+            """Run the ssh command one time (again after the agent is unlocked)."""
+            while True:
+                if self.agent is not None:
+                    self.agent.wait_until_unlocked(self.target)
+                try:
+                    return self.runner(ssh, input=input, capture=capture, quiet=quiet)
+                except subprocess.CalledProcessError as exc:
+                    if not is_auth_failure(exc):
+                        raise
+                    if self.agent is not None and self.agent.wait_until_unlocked(self.target):
+                        continue  # the agent was locked: one more attempt
+                    raise auth_failed_error(self.target, exc) from exc
 
         if not retry or self.retry_policy is None:
             return once()
-        return self.retry_policy.call(
-            once,
-            is_transient=is_ssh_connection_error,
-            what=f"ssh {self.target}",
-            error_name="connection or authentication error",
-            hint=SSH_255_HINT,
-        )
+        return self.retry_policy.call(once, is_transient=is_ssh_connection_error, what=f"ssh {self.target}")
 
     def run_bash(self, script: str, *, capture: bool = False, retry: bool = True, quiet: bool = False) -> str:
         """Run a bash script on the host, with errexit and pipefail."""

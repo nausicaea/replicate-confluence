@@ -44,9 +44,7 @@ def test_retry_limit(fake_ssh: FakeSsh, monkeypatch: pytest.MonkeyPatch, instant
     import time
 
     monkeypatch.setattr(time, "monotonic", lambda: float(next(clock)))
-    with pytest.raises(
-        SystemExit, match=r"connection or authentication error for more than 600 s.*SSH agent is locked"
-    ):
+    with pytest.raises(SystemExit, match="connection error for more than 600 s"):
         cli.main([*OPTIONS, "--retry-limit", "600", *HOSTS])
     assert not any("systemctl" in e["command"] for e in fake_ssh.entries())
 
@@ -56,3 +54,40 @@ def test_remote_error_is_not_retried(fake_ssh: FakeSsh, monkeypatch: pytest.Monk
     monkeypatch.setenv("FAKE_TEST_HOSTS", "")
     with pytest.raises(SystemExit, match="does not have"):
         cli.main([*OPTIONS, *HOSTS])
+
+
+def test_auth_failure_does_not_hammer_the_server(
+    fake_ssh: FakeSsh, remote_dirs: RemoteDirs, monkeypatch: pytest.MonkeyPatch, instant_retry: None
+) -> None:
+    """Authentication failures (no agent): one attempt only, then the script stops with the --resume hint."""
+    from replicate_confluence.ssh_agent import SshAgent
+
+    monkeypatch.setattr(SshAgent, "detect", classmethod(lambda cls: cls(had_keys=False)))
+    monkeypatch.setenv("FAKE_SSH_FAULTS", json.dumps([{"match": "has-session", "times": 100, "when": "auth"}]))
+    with pytest.raises(SystemExit, match="does not try again"):
+        cli.main([*OPTIONS, "--remote-dir", str(remote_dirs.base), *HOSTS])
+    assert sum(1 for e in fake_ssh.entries() if e.get("fault") == "auth") == 1
+
+
+def test_locked_agent_during_run(
+    fake_ssh: FakeSsh, remote_dirs: RemoteDirs, monkeypatch: pytest.MonkeyPatch, instant_retry: None
+) -> None:
+    """The agent locks during a poll: one failure, the script waits for the agent, then the run completes."""
+    from replicate_confluence.ssh_agent import SshAgent
+
+    # Unlocked, then locked after the first authentication failure, then unlocked again.
+    states = iter([True] * 1000)
+    locked = {"polls": 0}
+
+    def check() -> bool:
+        """Report a locked agent two times after the first authentication failure."""
+        if any(e.get("fault") == "auth" for e in fake_ssh.entries()) and locked["polls"] < 2:
+            locked["polls"] += 1
+            return False
+        return next(states)
+
+    monkeypatch.setattr(SshAgent, "detect", classmethod(lambda cls: cls(had_keys=True, check=check)))
+    monkeypatch.setenv("FAKE_SSH_FAULTS", json.dumps([{"match": "has-session", "times": 1, "when": "auth"}]))
+    cli.main([*OPTIONS, "--remote-dir", str(remote_dirs.base), *HOSTS])
+    assert sum(1 for e in fake_ssh.entries() if e.get("fault") == "auth") == 1
+    assert locked["polls"] == 2

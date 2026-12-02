@@ -39,6 +39,7 @@ from .remote import MySQL, Remote
 from .retry import RetryPolicy
 from .runner import Runner, dry_runner, subprocess_runner
 from .settings import update_global_settings
+from .ssh_agent import SshAgent
 
 # Tools that the jobs, the lock and the uploads need on the test hosts. flock
 # serialises the rsync receivers and shows that a job runs.
@@ -179,9 +180,13 @@ def run_replicate(args: argparse.Namespace) -> None:
     runner: Runner = dry_runner if dry_run else subprocess_runner
     retry_policy = RetryPolicy(limit=args.retry_limit)
 
+    # Note if the SSH agent has keys now: if it has none later (locked), the
+    # script waits without connections (no authentication failures).
+    agent = None if dry_run else SshAgent.detect()
+
     def remote(host: str, fwd: bool = False) -> Remote:
         """Return a Remote for the host, with the SSH user and runner of this run."""
-        return Remote(host, args.ssh_user, runner, forward_agent=fwd, retry_policy=retry_policy)
+        return Remote(host, args.ssh_user, runner, forward_agent=fwd, retry_policy=retry_policy, agent=agent)
 
     prod_app = remote(args.prod, args.forward_agent)
     prod_db = remote(args.prod_db, args.forward_agent)

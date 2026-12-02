@@ -18,7 +18,9 @@ The test hosts have stable networks. Only the executing host can lose its connec
 
 - **SSH options.** Each ssh call uses `ConnectTimeout=15`, `ServerAliveInterval=15` and `ServerAliveCountMax=4`. A lost connection fails in about one minute.
 - **Retries.** The exit code 255 of ssh means a connection error. Then the tool waits and runs the command again. The wait time starts at 2 s and doubles up to 60 s. If the errors continue for longer than `--retry-limit` (default 1800 s), the tool stops. Sleep mode does not count, because the tool uses a clock that stops in sleep mode.
-- **Retries also after an authentication error.** ssh gives the exit code 255 also when the authentication fails, for example when your SSH agent is locked. The tool shows a warning with this hint and tries again. Unlock the agent, and the run continues.
+- **No blind retries after an authentication failure.** ssh gives the exit code 255 also when the authentication fails ("Permission denied"). Many failures can make a server block the executing host (for example, fail2ban), and then all connections fail. Thus, the tool does not try again after an authentication failure:
+  - At the start, the tool notes if your SSH agent has keys (`ssh-add -l`, on the executing host only). Before each ssh call, it examines the agent again. If the agent had keys and has none now (for example, it is locked), the tool shows a warning and waits. It does not connect to a server until the agent has keys again. Then it continues. The jobs on the hosts continue in the meantime.
+  - If the authentication fails while the agent has keys, or without an agent, the tool stops at once. Correct the cause, then continue with `--resume RUN_ID`.
 - **Jobs.** The long steps and the steps that change the database run as jobs in detached tmux sessions: rsync on production, the other jobs on the test hosts. A job continues when the connection stops. The tool polls the status of the job and shows the new log lines.
 - **Copies.** rsync runs as a tmux job on production (copy method A) and reads the data only. It continues when the connection of the executing host stops, and it starts only once. `--partial` keeps a partly copied file for a new attempt (for example, after a failure and `--resume`). The receiver on the test host runs under `flock`. An rsync dry run runs directly, without a job.
 - **Safe repeats.** Each step is safe to run two times. The tool uploads SQL to a file first (a repeated upload replaces it, and a SHA-256 checksum makes sure that the file is complete). The procedures step drops and creates the procedures. The trigger dump has `DROP TRIGGER` statements. The settings edit finds no change in a second run. The deletion of the dump uses `rm --force`.
@@ -129,7 +131,9 @@ After a failure, the lock stays. Then you have two possibilities:
 
 | Message | Cause | Action |
 | --- | --- | --- |
-| `connection or authentication error for more than 1800 s` | The network was not available, or the SSH authentication failed (for example, a locked SSH agent), for longer than `--retry-limit`. | Make sure that the network is available and that the SSH agent is unlocked. Then continue with `--resume RUN_ID`. |
+| `connection error for more than 1800 s` | The network was not available for longer than `--retry-limit`. A server can also block the executing host for some time (for example, fail2ban). | Make sure that the network is available. Then continue with `--resume RUN_ID`. |
+| `the SSH agent has no keys (is it locked?)` | The SSH agent is locked. The tool waits and does not connect. | Unlock the agent (for example, `ssh-add -X`). The tool continues. |
+| `the SSH authentication for ... failed ... does not try again` | The server refused the key. | Make sure that `ssh <user>@<host> true` works. Then continue with `--resume RUN_ID`. |
 | `has the lock of the run ...` | Another run is active, or it stopped. | Continue that run with `--resume`, or remove the stale lock (see above). |
 | `the job <step> on <host> failed with exit code N. Log: ...` | The job script failed. | Read the log. Correct the cause. Then continue with `--resume RUN_ID`. |
 | `the job <step> on <host> stopped without a result` | The test host restarted while the job ran. | Continue with `--resume RUN_ID`. The tool starts the job again. |
