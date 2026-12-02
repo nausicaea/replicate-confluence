@@ -134,6 +134,11 @@ class RemoteDirs:
         """Return the directory of the host (FAKE_REMOTE_DIR/<host>)."""
         return self.base / host
 
+    def is_clean(self, host: str) -> bool:
+        """Return True if nothing of a run stays on the host (the base directory is empty or deleted)."""
+        path = self.host(host)
+        return not path.exists() or not any(path.iterdir())
+
     def tools(self) -> list[dict[str, Any]]:
         """Return the calls of the stub tools (mysql, gunzip, pgrep) in the jobs."""
         if not self.tools_log.exists():
@@ -158,5 +163,6 @@ def remote_dirs(fake_ssh: FakeSsh, tmp_path: pathlib.Path, monkeypatch: pytest.M
     tools_log = tmp_path / "tools.log"
     monkeypatch.setenv("FAKE_TOOLS_LOG", str(tools_log))
     yield RemoteDirs(base, tools_log)
-    subprocess.run(["tmux", "-L", "replicate_confluence", "kill-server"], capture_output=True, env=dict(os.environ))
+    for sock in base.rglob("*.tmux"):
+        subprocess.run(["tmux", "-S", str(sock), "kill-server"], capture_output=True)
     shutil.rmtree(tmux_dir, ignore_errors=True)

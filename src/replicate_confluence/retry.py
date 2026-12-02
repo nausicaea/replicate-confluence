@@ -40,11 +40,15 @@ class RetryPolicy:
         *,
         is_transient: Callable[[BaseException], bool],
         what: str,
+        error_name: str = "connection error",
+        hint: str = "",
     ) -> T:
         """Call func. After a transient error, wait and call it again.
 
         Other errors go to the caller at once. "what" names the operation in
-        the warnings, for example "ssh root@dev.example.com".
+        the warnings, for example "ssh root@dev.example.com". error_name names
+        the transient error, and hint (if set) comes after the first warning
+        and in the final error.
         """
         start: float | None = None
         wait = self.first_wait
@@ -59,11 +63,14 @@ class RetryPolicy:
                     start = now
                 if now - start + wait > self.limit:
                     raise RetryLimitReached(
-                        f"{what}: connection error for more than {self.limit:.0f} s (last error: {describe(exc)}). "
-                        "Make sure that the network is available, then try again."
+                        f"{what}: {error_name} for more than {self.limit:.0f} s (last error: {describe(exc)}). "
+                        + (hint + " " if hint else "")
+                        + "Make sure that the network is available, then try again."
                     ) from exc
+                first = wait == self.first_wait
                 print(
-                    f"WARNING: {what}: connection error ({describe(exc)}). Try again in {wait:.0f} s.",
+                    f"WARNING: {what}: {error_name} ({describe(exc)}). Try again in {wait:.0f} s."
+                    + (f" {hint}" if hint and first else ""),
                     file=sys.stderr,
                     flush=True,
                 )

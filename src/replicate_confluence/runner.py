@@ -36,7 +36,9 @@ def subprocess_runner(
 ) -> str:
     """Run the command and return its output if capture is set.
 
-    Raise subprocess.CalledProcessError if the command fails.
+    Raise subprocess.CalledProcessError if the command fails. The standard
+    error goes to the operator after the command, and it is also in the
+    error (exc.stderr): it shows if ssh failed to authenticate.
     """
     if not quiet:
         print("+ " + shlex.join(args), file=sys.stderr, flush=True)
@@ -44,14 +46,20 @@ def subprocess_runner(
     # read the terminal of the operator.
     result = subprocess.run(
         list(args),
-        check=True,
+        check=False,
         text=True,
         # A log excerpt can end in the middle of a UTF-8 character.
         errors="replace",
         input=input,
         stdin=subprocess.DEVNULL if input is None else None,
         stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE,
     )
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+        sys.stderr.flush()
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, list(args), result.stdout, result.stderr)
     return result.stdout if capture else ""
 
 
